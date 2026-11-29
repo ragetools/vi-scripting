@@ -17,7 +17,7 @@ pub struct Paths {
 
 static PATHS: OnceLock<Paths> = OnceLock::new();
 
-const DEFAULTS: [(&str, &str); 5] = [
+const DEFAULTS: [(&str, &str); 7] = [
     ("autoexec.cfg", include_str!("../assets/autoexec.cfg")),
     (
         "resources/[examples]/hello/manifest.lua",
@@ -34,6 +34,14 @@ const DEFAULTS: [(&str, &str); 5] = [
     (
         "resources/[examples]/timeofday/main.lua",
         include_str!("../assets/resources/[examples]/timeofday/main.lua"),
+    ),
+    (
+        "resources/[examples]/noclip/manifest.lua",
+        include_str!("../assets/resources/[examples]/noclip/manifest.lua"),
+    ),
+    (
+        "resources/[examples]/noclip/main.lua",
+        include_str!("../assets/resources/[examples]/noclip/main.lua"),
     ),
 ];
 

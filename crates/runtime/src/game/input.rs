@@ -16,7 +16,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CallWindowProcA, CallWindowProcW, EnumWindows, GW_OWNER, GWLP_WNDPROC, GetCursorPos, GetWindow,
     GetWindowLongPtrA, GetWindowLongPtrW, GetWindowThreadProcessId, IsWindowUnicode,
     IsWindowVisible, SetWindowLongPtrA, SetWindowLongPtrW, WINDOW_LONG_PTR_INDEX, WM_KEYDOWN,
-    WM_KEYUP, WM_MOUSEWHEEL, WM_NCDESTROY, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDPROC,
+    WM_KEYUP, WM_KILLFOCUS, WM_MOUSEWHEEL, WM_NCDESTROY, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDPROC,
 };
 use windows::core::BOOL;
 
@@ -75,8 +75,18 @@ pub fn window() -> Option<HWND> {
     }
 }
 
-/// The devices the console takes from the game now (`CAPTURE_*` bits).
-pub fn set_capture(devices: u32) {
+/// Who takes devices from the game: the console while it is open, scripts that ask for the keyboard.
+#[derive(Clone, Copy)]
+pub enum Holder {
+    Console,
+    Scripts,
+}
+
+static HOLDERS: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
+
+/// The devices (`CAPTURE_*` bits) `holder` takes from the game now; the game loses what any holder takes.
+pub fn hold(holder: Holder, devices: u32) {
+    HOLDERS[holder as usize].store(devices, Ordering::Release);
     if !INSTALLED.load(Ordering::Acquire) {
         return;
     }
@@ -85,10 +95,13 @@ pub fn set_capture(devices: u32) {
         let patched = unsafe { patch_imports(base) };
         console::info(
             "input",
-            format!("{patched} of the game's input reads are held back while the console is open"),
+            format!("{patched} of the game's input reads can be held back"),
         );
         patched
     });
+    let devices = HOLDERS
+        .iter()
+        .fold(0, |all, h| all | h.load(Ordering::Acquire));
     let mut frozen = FROZEN.lock().unwrap_or_else(|e| e.into_inner());
     let before = HELD.load(Ordering::Acquire);
     if before == devices {
@@ -347,6 +360,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 let _ = catch_unwind(AssertUnwindSafe(|| handler(notches)));
             }
         }
+        WM_KILLFOCUS => crate::keys::release_all(),
         WM_NCDESTROY => WINDOW.store(0, Ordering::Release),
         _ => {}
     }

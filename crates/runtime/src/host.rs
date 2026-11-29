@@ -17,6 +17,8 @@ static BACKEND: OnceLock<Arc<dyn Backend>> = OnceLock::new();
 static SCRIPTING: Mutex<Option<Scripting>> = Mutex::new(None);
 static SNAPSHOT: Mutex<Snapshot> = Mutex::new(Snapshot::EMPTY);
 static LAST_TICK_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_DROP_CHECK_MS: AtomicU64 = AtomicU64::new(0);
+const DROP_CHECK_EVERY_MS: u64 = 500;
 static BOUND: AtomicUsize = AtomicUsize::new(0);
 
 const TICKING: Duration = Duration::from_secs(2);
@@ -103,11 +105,39 @@ pub fn tick() {
     tick_at(Instant::now());
 }
 
+/// `run.cfg` dropped in the runtime's folder by any tool: its commands run at the next tick, then it is deleted.
+fn run_dropped(scripting: &mut Scripting, paths: &Paths) {
+    let last = LAST_DROP_CHECK_MS.load(Ordering::Relaxed);
+    let now = since_start_ms();
+    if now.saturating_sub(last) < DROP_CHECK_EVERY_MS {
+        return;
+    }
+    LAST_DROP_CHECK_MS.store(now, Ordering::Relaxed);
+    let file = paths.root.join("run.cfg");
+    let Ok(text) = std::fs::read_to_string(&file) else {
+        return;
+    };
+    let _ = std::fs::remove_file(&file);
+    for line in text.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
+            continue;
+        }
+        console::echo(&format!("{line}    (run.cfg)"));
+        commands::run(scripting, line);
+    }
+}
+
 pub fn tick_at(now: Instant) {
+    let started = Instant::now();
     LAST_TICK_MS.store(since_start_ms(), Ordering::Relaxed);
     let Some(paths) = paths::get() else {
         return;
     };
+    tick_scripts(now, paths);
+    crate::perf::TICK.add(started.elapsed());
+}
+
+fn tick_scripts(now: Instant, paths: &'static Paths) {
     let mut slot = SCRIPTING.lock().unwrap_or_else(|e| e.into_inner());
     let scripting = slot.get_or_insert_with(|| {
         let mut scripting = Scripting::new(
@@ -133,6 +163,7 @@ pub fn tick_at(now: Instant) {
     for line in console::take_queue() {
         commands::run(scripting, &line);
     }
+    run_dropped(scripting, paths);
     scripting.tick(now);
     for line in scripting.take_queued() {
         commands::run(scripting, &line);

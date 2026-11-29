@@ -49,7 +49,8 @@ enum Input {
 static INPUT: Mutex<Vec<Input>> = Mutex::new(Vec::new());
 static F8_DOWN: AtomicBool = AtomicBool::new(false);
 
-/// A key from the game window: F8 opens and closes the console, the rest is the console's while it is open.
+/// A key from the game window: F8 opens and closes the console, the rest is the console's while it is open
+/// and the scripts' otherwise.
 pub fn key(vk: u32, down: bool) {
     if vk == u32::from(VK_F8.0) {
         let was = F8_DOWN.swap(down, Ordering::AcqRel);
@@ -58,6 +59,7 @@ pub fn key(vk: u32, down: bool) {
         }
         return;
     }
+    crate::keys::event(vk, down);
     if !super::is_open() {
         return;
     }

@@ -6,6 +6,7 @@ use mlua::{Function, Lua, MultiValue, Table, Value as LuaValue};
 
 use super::types::{Buffer, MAX_BUFFER, Vector3};
 use super::{Outcome, Shared, convert, describe, natives};
+use crate::keys;
 use crate::log::Level;
 use crate::natives::{Native, db, joaat};
 use crate::scripting::{Callable, Value};
@@ -341,6 +342,58 @@ pub fn install(lua: &Lua, shared: &Arc<Shared>) -> mlua::Result<()> {
             Ok(s.registry
                 .folder(&resource)
                 .and_then(|dir| read_inside(&dir, &file)))
+        })?,
+    )?;
+
+    g.set(
+        "IsKeyDown",
+        lua.create_function(|_, key: LuaValue| {
+            let code = match &key {
+                LuaValue::Integer(vk) => u8::try_from(*vk).ok(),
+                LuaValue::String(name) => keys::code(&name.to_string_lossy()),
+                _ => None,
+            };
+            let code = code.ok_or_else(|| mlua::Error::runtime(format!("{key:?} is not a key")))?;
+            Ok(keys::is_down(code))
+        })?,
+    )?;
+    let s = shared.clone();
+    g.set(
+        "RegisterKeyMapping",
+        lua.create_function(
+            move |_, (command, description, device, key): (String, String, String, Option<String>)| {
+                let key = match key {
+                    Some(key) if device.eq_ignore_ascii_case("keyboard") => key,
+                    Some(_) => {
+                        return Err(mlua::Error::runtime(format!(
+                            "{device}: only the keyboard can be mapped"
+                        )));
+                    }
+                    None => device,
+                };
+                keys::bind(&s.resource, &command, &description, &key).map_err(mlua::Error::runtime)
+            },
+        )?,
+    )?;
+    let s = shared.clone();
+    g.set(
+        "Notify",
+        lua.create_function(move |_, (text, seconds): (String, Option<f32>)| {
+            crate::console::toast(
+                Level::Info,
+                &s.resource,
+                &text,
+                seconds.unwrap_or(4.0).clamp(0.5, 30.0),
+            );
+            Ok(())
+        })?,
+    )?;
+    let s = shared.clone();
+    g.set(
+        "BlockGameKeyboard",
+        lua.create_function(move |_, on: bool| {
+            keys::block(&s.resource, on);
+            Ok(())
         })?,
     )?;
 

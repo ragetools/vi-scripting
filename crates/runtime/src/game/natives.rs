@@ -71,9 +71,61 @@ std::arch::global_asm!(
     ".seh_endproc",
 );
 
+std::arch::global_asm!(
+    ".text",
+    ".p2align 4",
+    ".globl vi_scripting_guarded_call",
+    "vi_scripting_guarded_call:",
+    ".seh_proc vi_scripting_guarded_call",
+    ".seh_handler __C_specific_handler, @except",
+    "push rbx",
+    ".seh_pushreg rbx",
+    "sub rsp, 32",
+    ".seh_stackalloc 32",
+    ".seh_endprologue",
+    "mov rbx, r8",
+    "mov rax, rcx",
+    "mov rcx, rdx",
+    "vi_scripting_guarded_call_try:",
+    "call rax",
+    "nop",
+    "vi_scripting_guarded_call_end:",
+    "mov qword ptr [rbx], rax",
+    "xor eax, eax",
+    "add rsp, 32",
+    "pop rbx",
+    "ret",
+    "vi_scripting_guarded_call_except:",
+    "add rsp, 32",
+    "pop rbx",
+    "ret",
+    ".seh_handlerdata",
+    ".long 1",
+    ".long vi_scripting_guarded_call_try@IMGREL",
+    ".long vi_scripting_guarded_call_end@IMGREL",
+    ".long 1",
+    ".long vi_scripting_guarded_call_except@IMGREL",
+    ".text",
+    ".seh_endproc",
+);
+
 unsafe extern "C" {
     /// `__try { handler(context) } __except (EXCEPTION_EXECUTE_HANDLER)`: 0, or the exception code.
     fn vi_scripting_native_call(handler: usize, context: *mut Context) -> u32;
+    /// `__try { *out = function(arg) } __except (EXCEPTION_EXECUTE_HANDLER)`: 0, or the exception code.
+    fn vi_scripting_guarded_call(function: usize, arg: usize, out: *mut usize) -> u32;
+}
+
+/// `function(arg)` with a fault in it caught: what it returned, or the exception code.
+///
+/// # Safety
+/// `function` takes one pointer-sized argument and returns one.
+pub unsafe fn guarded(function: usize, arg: usize) -> Result<usize, u32> {
+    let mut out = 0usize;
+    match unsafe { vi_scripting_guarded_call(function, arg, &mut out) } {
+        0 => Ok(out),
+        code => Err(code),
+    }
 }
 
 struct Segment<'a> {
@@ -866,6 +918,48 @@ mod tests {
         let error = unsafe { invoke(faulting as *const () as usize, &[], &mut ret) }.unwrap_err();
         assert!(error.contains("no native lock known"), "{error}");
         assert_eq!(ret, [0; 4]);
+    }
+
+    unsafe extern "C" fn doubles(arg: usize) -> usize {
+        arg * 2 + 1
+    }
+
+    unsafe extern "C" fn faults_after_using_registers(_: usize) -> usize {
+        unsafe {
+            std::arch::asm!(
+                "mov r12, 1",
+                "mov r13, 2",
+                "mov rsi, 5",
+                "mov rdi, 6",
+                "mov qword ptr [r12 + 7], 0",
+                out("r12") _,
+                out("r13") _,
+                out("rsi") _,
+                out("rdi") _,
+            )
+        };
+        0
+    }
+
+    #[inline(never)]
+    fn guarded_keeping_locals(function: usize) -> (Result<usize, u32>, u64) {
+        let locals: [u64; 6] =
+            std::array::from_fn(|i| std::hint::black_box(0x2222 * (i as u64 + 1)));
+        let result = unsafe { guarded(function, 20) };
+        (result, locals.iter().sum())
+    }
+
+    #[test]
+    fn guarded_calls_return_a_value_or_the_fault() {
+        assert_eq!(
+            unsafe { guarded(doubles as *const () as usize, 20) },
+            Ok(41)
+        );
+        let (result, sum) =
+            guarded_keeping_locals(faults_after_using_registers as *const () as usize);
+        assert_eq!(result, Err(0xC000_0005));
+        assert_eq!(sum, 0x2222 * 21);
+        assert_eq!(unsafe { guarded(doubles as *const () as usize, 1) }, Ok(3));
     }
 
     #[repr(C)]

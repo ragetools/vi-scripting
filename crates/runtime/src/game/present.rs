@@ -295,7 +295,9 @@ impl Chain {
             ptr: unsafe { frames.rtvs.GetCPUDescriptorHandleForHeapStart() }.ptr
                 + index as usize * frames.rtv_size,
         };
+        let waiting = Instant::now();
         self.wait(done);
+        crate::perf::OVERLAY_WAIT.add(waiting.elapsed());
         let back: ID3D12Resource =
             unsafe { swap_chain.GetBuffer(index) }.map_err(|e| format!("GetBuffer: {e}"))?;
         unsafe {
@@ -422,11 +424,14 @@ impl State {
         let Some(chain) = self.chain.as_mut() else {
             return Ok(());
         };
+        crate::perf::PRESENT_GAP.add(chain.last_present.elapsed());
         chain.last_present = Instant::now();
         let swap_chain = swap_chain
             .cast::<IDXGISwapChain3>()
             .map_err(|e| format!("IDXGISwapChain3: {e}"))?;
+        let drawing = Instant::now();
         chain.draw(&swap_chain, handler)?;
+        crate::perf::OVERLAY.add(drawing.elapsed());
         self.drawn += 1;
         Ok(())
     }

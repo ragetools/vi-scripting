@@ -10,7 +10,7 @@ pub struct Builtin {
     pub help: &'static str,
 }
 
-pub const BUILTINS: [Builtin; 13] = [
+pub const BUILTINS: [Builtin; 15] = [
     Builtin {
         name: "help",
         args: "",
@@ -76,12 +76,30 @@ pub const BUILTINS: [Builtin; 13] = [
         args: "<file>",
         help: "Run the commands of a file of the vi-scripting folder",
     },
+    Builtin {
+        name: "keys",
+        args: "",
+        help: "List the keys resources bound to commands",
+    },
+    Builtin {
+        name: "perf",
+        args: "",
+        help: "What the runtime cost the game since the last perf",
+    },
 ];
 
 const ALIASES: [(&str, &str); 3] = [("cls", "clear"), ("?", "help"), ("list", "resources")];
 
 /// Answered by the console itself, without the game's script thread.
-const HERE: [&str; 5] = ["help", "clear", "status", "resources", "natives"];
+const HERE: [&str; 7] = [
+    "help",
+    "clear",
+    "status",
+    "resources",
+    "natives",
+    "keys",
+    "perf",
+];
 
 pub fn is_builtin(name: &str) -> bool {
     BUILTINS.iter().any(|b| b.name == name) || ALIASES.iter().any(|(alias, _)| *alias == name)
@@ -184,6 +202,12 @@ fn here(name: &str, args: &[String]) -> bool {
         "clear" => console::clear(),
         "status" => status(),
         "resources" => resources(),
+        "keys" => key_bindings(),
+        "perf" => {
+            for line in crate::perf::report() {
+                console::info("perf", line);
+            }
+        }
         _ => natives(&args.join(" ")),
     }
     true
@@ -282,6 +306,26 @@ fn resources() {
             format!(
                 "{color}{:<9}^0 {:<20} {:<8} {profile}  {detail}",
                 r.state, r.name, r.version
+            ),
+        );
+    }
+}
+
+fn key_bindings() {
+    let bindings = crate::keys::bindings();
+    if bindings.is_empty() {
+        console::info(
+            "keys",
+            "no key is bound: resources bind keys with RegisterKeyMapping",
+        );
+        return;
+    }
+    for (key, command, description, resource) in bindings {
+        console::info(
+            "keys",
+            format!(
+                "{:<9} ^3{command}^0  {description}  ({resource})",
+                crate::keys::name(key)
             ),
         );
     }

@@ -59,13 +59,27 @@ pub fn open_log_file(path: &Path) {
     }
 }
 
+fn clock() -> String {
+    let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    format!(
+        "{:02}:{:02}:{:02}.{:03}",
+        t.wHour, t.wMinute, t.wSecond, t.wMilliseconds
+    )
+}
+
 pub fn push(line: Line) {
     let text = line.text.replace('\t', "    ");
     if let Some(file) = lock(&FILE).as_mut() {
+        let stamp = clock();
+        let mut out = String::new();
         for part in text.lines() {
-            let _ = writeln!(file, "[{}] {}", line.channel, strip_colors(part));
+            out.push_str(&format!(
+                "{stamp} [{}] {}\n",
+                line.channel,
+                strip_colors(part)
+            ));
         }
-        let _ = file.flush();
+        let _ = file.write_all(out.as_bytes());
     }
     if line.level == Level::Error && !is_open() {
         let first = strip_colors(text.lines().next().unwrap_or_default());
@@ -126,11 +140,14 @@ pub fn is_open() -> bool {
 /// The console takes the keyboard, the mouse and the pads from the game while it is open.
 pub fn set_open(open: bool) {
     OPEN.store(open, Ordering::Release);
-    input::set_capture(if open {
-        input::CAPTURE_KEYBOARD | input::CAPTURE_MOUSE | input::CAPTURE_PAD
-    } else {
-        0
-    });
+    input::hold(
+        input::Holder::Console,
+        if open {
+            input::CAPTURE_KEYBOARD | input::CAPTURE_MOUSE | input::CAPTURE_PAD
+        } else {
+            0
+        },
+    );
 }
 
 pub fn toggle() {

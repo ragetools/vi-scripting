@@ -17,8 +17,9 @@ struct TitleInfo {
 }
 
 /// Each part's log line and what it says when the part works.
-const EXPECTED: [(&str, &str); 4] = [
+const EXPECTED: [(&str, &str); 5] = [
     ("[natives] ", " natives bound to the "),
+    ("[jobs] ", "checked first"),
     ("[tick] ", "hooked"),
     ("[present] ", "hooked"),
     ("[input] ", "waiting for the game window"),
@@ -155,10 +156,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     }
     let failed: Vec<&str> = EXPECTED
         .iter()
-        .filter(|(part, works)| {
-            !log.lines()
-                .any(|l| l.starts_with(part) && l.contains(works))
-        })
+        .filter(|(part, works)| !log.lines().any(|l| l.contains(part) && l.contains(works)))
         .map(|(part, _)| part.trim())
         .collect();
     if rc != 0 || !failed.is_empty() {

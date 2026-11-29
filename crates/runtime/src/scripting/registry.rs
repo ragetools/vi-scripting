@@ -217,6 +217,7 @@ impl Registry {
         lock(&self.handlers).retain(|h| h.resource != resource);
         lock(&self.exports).retain(|(owner, _), _| owner != resource);
         lock(&self.commands).retain(|_, c| c.resource != resource);
+        crate::keys::forget(resource);
     }
 
     pub fn set_state(&self, resource: &str, state: State) {

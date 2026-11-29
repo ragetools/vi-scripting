@@ -464,6 +464,7 @@ pub(crate) mod tests {
     #[derive(Default)]
     pub(crate) struct Fake {
         pub(crate) calls: Mutex<Vec<(&'static str, Vec<u64>)>>,
+        timer: std::sync::atomic::AtomicU64,
     }
 
     impl Backend for Fake {
@@ -486,6 +487,7 @@ pub(crate) mod tests {
                 }
                 "GET_ENTITY_COORDS" => ret[..2].copy_from_slice(&vec3_cells([1.5, -2.0, 3.0])),
                 "GET_CLOCK_HOURS" => ret[0] = 7,
+                "GET_GAME_TIMER" => ret[0] = self.timer.fetch_add(100, Ordering::Relaxed),
                 _ => {}
             }
             Ok(())
@@ -866,6 +868,64 @@ pub(crate) mod tests {
         );
         assert_eq!(light.natives_per_tick, 0.0);
         assert_eq!(heavy.history.len(), 6);
+    }
+
+    #[test]
+    fn the_noclip_example_flies_along_the_camera() {
+        let mut h = Harness::new(
+            "noclip",
+            &[
+                (
+                    "noclip/manifest.lua",
+                    include_str!("../../assets/resources/[examples]/noclip/manifest.lua"),
+                ),
+                (
+                    "noclip/main.lua",
+                    include_str!("../../assets/resources/[examples]/noclip/main.lua"),
+                ),
+            ],
+        );
+        h.scripting.start("noclip").unwrap();
+        assert!(
+            crate::keys::bindings()
+                .iter()
+                .any(|(key, command, _, resource)| *key == 0x78
+                    && command == "noclip"
+                    && resource == "noclip")
+        );
+        assert!(h.scripting.command("noclip", &[], "noclip"));
+        crate::keys::event(u32::from(b'W'), true);
+        h.tick(16);
+        h.tick(16);
+        crate::keys::event(u32::from(b'W'), false);
+        let calls = h.fake.calls.lock().unwrap().clone();
+        let called = |name: &str, args: &[u64]| calls.iter().any(|(n, a)| *n == name && a == args);
+        assert!(
+            called("FREEZE_ENTITY_POSITION", &[0x10, 0x20, 1]),
+            "{calls:?}"
+        );
+        assert!(called("SET_ENTITY_VISIBLE", &[0x10, 0x20, 0]), "{calls:?}");
+        let moved = calls
+            .iter()
+            .find(|(n, _)| *n == "SET_ENTITY_COORDS")
+            .expect("the noclip moves the player");
+        let [x, y, z] = crate::natives::cells_vec3(&moved.1[2..4]);
+        assert_eq!((x, z), (1.5, 3.0));
+        assert!((y - -1.0).abs() < 1e-4, "10 m/s for 0.1 s along +y: {y}");
+        h.scripting.stop("noclip").unwrap();
+        let calls = h.fake.calls.lock().unwrap().clone();
+        assert!(
+            calls
+                .iter()
+                .rev()
+                .any(|(n, a)| *n == "FREEZE_ENTITY_POSITION" && a == &[0x10, 0x20, 0]),
+            "stopping the resource lands the player"
+        );
+        assert!(
+            !crate::keys::bindings()
+                .iter()
+                .any(|(_, _, _, r)| r == "noclip")
+        );
     }
 
     #[test]

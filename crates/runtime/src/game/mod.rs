@@ -1,6 +1,7 @@
 pub mod faults;
 pub mod hook;
 pub mod input;
+pub mod jobs;
 pub mod natives;
 pub mod present;
 pub mod tick;
@@ -10,6 +11,7 @@ use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::time::Instant;
 
 use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12GraphicsCommandList};
 use windows::Win32::Graphics::Dxgi::IDXGISwapChain1;
@@ -68,7 +70,18 @@ impl Backend for GameNatives {
             .get()
             .and_then(|n| n.handler(id))
             .ok_or_else(|| Failure::Refused("no handler for this native in the game".into()))?;
-        unsafe { natives::invoke(handler, args, ret) }.map_err(Failure::Fault)
+        let native = db().by_id(id);
+        let name = native.map_or("a native", |n| n.name);
+        if name == "SET_ENTITY_COORDS"
+            && let [lo, hi, ..] = args
+        {
+            jobs::coords_guard(*lo, *hi)
+                .map_err(|e| Failure::Refused(format!("{name} not called: {e}")))?;
+        }
+        let started = Instant::now();
+        let result = unsafe { natives::invoke(handler, args, ret) }.map_err(Failure::Fault);
+        crate::perf::native(name, started.elapsed());
+        result
     }
 }
 
@@ -154,6 +167,11 @@ pub fn start(info: &TitleInfo) -> Result<(), String> {
         }
         Err(e) => console::error("natives", format!("none bound: {e}")),
     }
+    report(
+        "jobs",
+        jobs::init(base, size, build)
+            .map(|()| "SET_ENTITY_COORDS on a ped waits for its update jobs: checked first".into()),
+    );
     let hooked = report("tick", unsafe {
         tick::install(base, size, crate::host::tick)
     });

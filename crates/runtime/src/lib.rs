@@ -4,9 +4,11 @@
 pub mod console;
 pub mod game;
 pub mod host;
+pub mod keys;
 pub mod log;
 pub mod natives;
 pub mod paths;
+pub mod perf;
 pub mod scripting;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};

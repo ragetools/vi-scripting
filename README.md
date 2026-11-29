@@ -16,8 +16,9 @@ It needs a VIctory build that loads host DLLs through `VICTORY_LOAD_DLLS`, such 
    its own arguments on to `victory.exe`.
 3. Press **F8** in game.
 
-On the first start the runtime writes `vi-scripting/autoexec.cfg` and two example resources,
-`vi-scripting/resources/[examples]/hello` and `timeofday`. Its log is `vi-scripting/logs/vi-scripting.log`.
+On the first start the runtime writes `vi-scripting/autoexec.cfg` and the example resources in
+`vi-scripting/resources/[examples]`: `hello`, `timeofday` and `noclip` (**F9** flies, the camera gives the
+way). Its log is `vi-scripting/logs/vi-scripting.log`.
 
 ## The console
 
@@ -36,11 +37,14 @@ history, Tab completes command and resource names, `^1`..`^9` in printed text ar
 | `native <name> [args...]` | Call a native and print what it returns: `native GET_CLOCK_HOURS` |
 | `natives <filter>` | Search the natives by name or namespace |
 | `status` | Game build, natives bound, script tick, overlay |
+| `perf` | What the runtime cost the game since the last `perf`: its tick, its natives, its overlay |
+| `keys` | The keys resources bound to commands |
 | `exec <file>` | Run the commands of a file of the `vi-scripting` folder |
 | `help`, `clear` | |
 
 Commands registered by resources run the same way. `autoexec.cfg` holds commands run when the game starts,
-one per line.
+one per line. Any tool can drop a `vi-scripting/run.cfg`: its commands run at the next script tick, then the
+file is deleted.
 
 The **Resources** window profiles every running resource: its own script time per tick (average and worst
 over the last 120 ticks, with a graph), its Lua memory and its native calls per tick. Time a resource spends
@@ -95,6 +99,10 @@ end)
 | `exports('name', fn)`, `exports.resource:name(...)` | Functions other resources call |
 | `RegisterCommand(name, fn)`, `ExecuteCommand(line)` | Console commands |
 | `GetCurrentResourceName()`, `GetResourceState(name)`, `LoadResourceFile(resource, path)` | Resources |
+| `IsKeyDown(key)` | A key held down (`'W'`, `'F9'`, `'SPACE'`, `'SHIFT'`, `'PAGEUP'`...); always false while the console is open |
+| `RegisterKeyMapping(command, description, 'keyboard', key)` | A key that runs a command; `+command` runs on press and `-command` on release |
+| `BlockGameKeyboard(on)` | The game gets no keyboard while any resource asks it; a stopped resource lets go |
+| `Notify(text, seconds)` | A note in the corner of the screen |
 | `vector3(x, y, z)`, `joaat(text)`, `NativeBuffer(size)`, `GetNativeInfo(name)` | Helpers |
 | `InvokeNative(hash or name, ...)` | A native by its 64-bit hash or name |
 | `Scripting.Wait`, `Scripting.CreateThread`, ... | The same functions under one table |
@@ -127,6 +135,9 @@ value, so `==` and table keys work.
 
 - A native that faults is caught: the call becomes a Lua error, the engine lock it held is released, and the
   console says where it faulted.
+- `SET_ENTITY_COORDS` on a ped waits for the ped's update jobs, and from where scripts run that wait can
+  freeze the game: the runtime reads the jobs first and refuses the call for that tick when it would wait.
+- A native that holds the game's thread more than 4 ms is reported in the console (`perf` sums them up).
 - A script that runs for more than a second without `Wait` is stopped with an error.
 - Errors in a thread, an event handler or a command stop that thread only.
 - Events, exports and commands calling one another more than 16 deep are refused.

@@ -102,9 +102,47 @@ fn install(args: &[String]) -> Result<(), String> {
         &dist.join("vi-scripting.exe"),
         &game.join("vi-scripting.exe"),
     )?;
+    add_examples(&game.join("vi-scripting").join("resources"))?;
     println!(
         "installed: start {} to play with the console (F8)",
         game.join("vi-scripting.exe").display()
     );
+    Ok(())
+}
+
+fn copy_dir(from: &Path, to: &Path) -> Result<(), String> {
+    let entries = std::fs::read_dir(from).map_err(|e| format!("{}: {e}", from.display()))?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let target = to.join(entry.file_name());
+        if path.is_dir() {
+            copy_dir(&path, &target)?;
+        } else {
+            copy(&path, &target)?;
+        }
+    }
+    Ok(())
+}
+
+/// Example resources a game folder does not have yet; the runtime writes them all itself on its first start,
+/// and those already there are never touched.
+fn add_examples(resources: &Path) -> Result<(), String> {
+    if !resources.is_dir() {
+        return Ok(());
+    }
+    let examples = root().join("crates/runtime/assets/resources/[examples]");
+    let entries =
+        std::fs::read_dir(&examples).map_err(|e| format!("{}: {e}", examples.display()))?;
+    for entry in entries.flatten().filter(|e| e.path().is_dir()) {
+        let target = resources.join("[examples]").join(entry.file_name());
+        if target.exists() {
+            continue;
+        }
+        copy_dir(&entry.path(), &target)?;
+        println!(
+            "added the example resource {}",
+            entry.file_name().to_string_lossy()
+        );
+    }
     Ok(())
 }
