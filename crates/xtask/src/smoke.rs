@@ -110,12 +110,12 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let dir = crate::root().join("target").join("smoke");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let dll = dir.join("vi_scripting.dll");
+    let dll = dir.join("vi_scripting_runtime.dll");
     crate::copy(
         &crate::root()
             .join("target")
             .join("release")
-            .join("vi_scripting.dll"),
+            .join("vi_scripting_runtime.dll"),
         &dll,
     )?;
     println!("smoke: mapping {}", image.display());

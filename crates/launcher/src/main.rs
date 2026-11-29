@@ -5,7 +5,7 @@ use std::process::Command;
 use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
 use windows::core::HSTRING;
 
-const DLL: &str = "vi_scripting.dll";
+const DLL: &str = "vi_scripting_runtime.dll";
 const GAME: &str = "victory.exe";
 const LOAD_DLLS: &str = "VICTORY_LOAD_DLLS";
 
@@ -96,12 +96,15 @@ mod tests {
 
     #[test]
     fn the_runtime_comes_first_and_only_once() {
-        let dll = Path::new(r"C:\game\vi-scripting\vi_scripting.dll");
+        let dll = Path::new(r"C:\game\vi-scripting\vi_scripting_runtime.dll");
         assert_eq!(load_list(dll, None), OsString::from(dll));
-        let existing = OsString::from(r" C:\other\VI_SCRIPTING.DLL ; C:\game\shvi\shvi_core.dll;;");
+        let existing =
+            OsString::from(r" C:\other\VI_SCRIPTING_RUNTIME.DLL ; C:\game\shvi\shvi_core.dll;;");
         assert_eq!(
             load_list(dll, Some(existing)),
-            OsString::from(r"C:\game\vi-scripting\vi_scripting.dll;C:\game\shvi\shvi_core.dll")
+            OsString::from(
+                r"C:\game\vi-scripting\vi_scripting_runtime.dll;C:\game\shvi\shvi_core.dll"
+            )
         );
     }
 }

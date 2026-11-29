@@ -73,8 +73,8 @@ fn dist() -> Result<PathBuf, String> {
     let release = root().join("target").join("release");
     let dist = root().join("dist");
     copy(
-        &release.join("vi_scripting.dll"),
-        &dist.join("vi-scripting").join("vi_scripting.dll"),
+        &release.join("vi_scripting_runtime.dll"),
+        &dist.join("vi-scripting").join("vi_scripting_runtime.dll"),
     )?;
     copy(
         &release.join("vi-scripting.exe"),
@@ -94,8 +94,8 @@ fn install(args: &[String]) -> Result<(), String> {
     }
     let dist = dist()?;
     copy(
-        &dist.join("vi-scripting").join("vi_scripting.dll"),
-        &game.join("vi-scripting").join("vi_scripting.dll"),
+        &dist.join("vi-scripting").join("vi_scripting_runtime.dll"),
+        &game.join("vi-scripting").join("vi_scripting_runtime.dll"),
     )
     .map_err(|e| format!("{e} (is the game still running?)"))?;
     copy(

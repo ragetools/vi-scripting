@@ -139,7 +139,7 @@ The toolchain is pinned in `rust-toolchain.toml` (MSVC target).
 
 ```sh
 cargo test --workspace
-cargo xtask dist                      # dist/vi-scripting.exe and dist/vi-scripting/vi_scripting.dll
+cargo xtask dist                      # dist/vi-scripting.exe and dist/vi-scripting/vi_scripting_runtime.dll
 cargo xtask install <game folder>     # dist, then copied next to victory.exe
 cargo xtask smoke                     # the release runtime started against VIctory's cached game image
 cargo run -p vi-scripting-runtime --example preview   # the console drawn without the game, as a PNG
@@ -150,7 +150,7 @@ cargo run -p vi-scripting-runtime --example preview   # the console drawn withou
 
 | Crate | |
 | --- | --- |
-| `crates/runtime` | `vi_scripting.dll`: hooks, natives, Lua, console |
+| `crates/runtime` | `vi_scripting_runtime.dll`: hooks, natives, Lua, console |
 | `crates/launcher` | `vi-scripting.exe` |
 | `crates/xtask` | The tasks above |
 

@@ -9,9 +9,9 @@ use std::mem::ManuallyDrop;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use vi_scripting::console::{self, ui};
-use vi_scripting::host;
-use vi_scripting::natives::{Backend, Failure, db, vec3_cells};
+use vi_scripting_runtime::console::{self, ui};
+use vi_scripting_runtime::host;
+use vi_scripting_runtime::natives::{Backend, Failure, db, vec3_cells};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
 use windows::Win32::Graphics::Direct3D12::*;
