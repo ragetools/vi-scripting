@@ -1,0 +1,110 @@
+mod natives;
+mod smoke;
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+
+const USAGE: &str = "\
+usage: cargo xtask <task>
+
+  natives <natives.json | vi-natives clone>   regenerate crates/runtime/data/natives.tsv
+  dist                                        build the release runtime and launcher into dist/
+  install <game folder>                       dist, then copy it next to victory.exe
+  smoke [victory-image dll]                   load the release runtime against a cached game image";
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let result = match args.first().map(String::as_str) {
+        Some("natives") => natives::run(&args[1..]),
+        Some("dist") => dist().map(|_| ()),
+        Some("install") => install(&args[1..]),
+        Some("smoke") => smoke::run(&args[1..]),
+        _ => Err(USAGE.to_owned()),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+pub fn root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .expect("crates/xtask sits two levels under the workspace")
+        .to_path_buf()
+}
+
+pub fn cargo(args: &[&str]) -> Result<(), String> {
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let status = Command::new(cargo)
+        .args(args)
+        .current_dir(root())
+        .status()
+        .map_err(|e| format!("cargo: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("cargo {} failed ({status})", args.join(" ")))
+    }
+}
+
+fn copy(from: &Path, to: &Path) -> Result<(), String> {
+    if let Some(parent) = to.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
+    std::fs::copy(from, to)
+        .map(drop)
+        .map_err(|e| format!("copying {} to {}: {e}", from.display(), to.display()))
+}
+
+fn dist() -> Result<PathBuf, String> {
+    cargo(&[
+        "build",
+        "--release",
+        "-p",
+        "vi-scripting-runtime",
+        "-p",
+        "vi-scripting-launcher",
+    ])?;
+    let release = root().join("target").join("release");
+    let dist = root().join("dist");
+    copy(
+        &release.join("vi_scripting.dll"),
+        &dist.join("vi-scripting").join("vi_scripting.dll"),
+    )?;
+    copy(
+        &release.join("vi-scripting.exe"),
+        &dist.join("vi-scripting.exe"),
+    )?;
+    println!("dist: {}", dist.display());
+    Ok(dist)
+}
+
+fn install(args: &[String]) -> Result<(), String> {
+    let game = PathBuf::from(
+        args.first()
+            .ok_or("usage: cargo xtask install <game folder>")?,
+    );
+    if !game.join("victory.exe").is_file() {
+        return Err(format!("no victory.exe in {}", game.display()));
+    }
+    let dist = dist()?;
+    copy(
+        &dist.join("vi-scripting").join("vi_scripting.dll"),
+        &game.join("vi-scripting").join("vi_scripting.dll"),
+    )
+    .map_err(|e| format!("{e} (is the game still running?)"))?;
+    copy(
+        &dist.join("vi-scripting.exe"),
+        &game.join("vi-scripting.exe"),
+    )?;
+    println!(
+        "installed: start {} to play with the console (F8)",
+        game.join("vi-scripting.exe").display()
+    );
+    Ok(())
+}
