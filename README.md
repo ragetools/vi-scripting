@@ -17,8 +17,10 @@ It needs a VIctory build that loads host DLLs through `VICTORY_LOAD_DLLS`, such 
 3. Press **F8** in game.
 
 On the first start the runtime writes `vi-scripting/autoexec.cfg` and the example resources in
-`vi-scripting/resources/[examples]`: `hello`, `timeofday` and `noclip` (**F9** flies, the camera gives the
-way). Its log is `vi-scripting/logs/vi-scripting.log`.
+`vi-scripting/resources/[examples]`: `hello`, `timeofday`, `noclip` (**F9** flies, the camera gives the
+way), `imgui` (**F7** opens a window that sets the clock) and `esp` (**F6** boxes and names the player and the
+closest vehicle). Its log is `vi-scripting/logs/vi-scripting.log`, and `vi-scripting/types` holds the annotations
+an editor reads to complete the API ([API.md](API.md#editor-setup)).
 
 ## The console
 
@@ -39,6 +41,7 @@ history, Tab completes command and resource names, `^1`..`^9` in printed text ar
 | `status` | Game build, natives bound, script tick, overlay |
 | `perf` | What the runtime cost the game since the last `perf`: its tick, its natives, its overlay |
 | `keys` | The keys resources bound to commands |
+| `drawcheck [fov reading]` | Compare where the runtime draws points of the world with where the game puts them |
 | `exec <file>` | Run the commands of a file of the `vi-scripting` folder |
 | `help`, `clear` | |
 
@@ -91,6 +94,8 @@ end)
 
 ### API
 
+The essentials; [API.md](API.md) has every function and value.
+
 | | |
 | --- | --- |
 | `Wait(ms)` | Let the game run, come back in `ms` (0: next tick) |
@@ -103,6 +108,8 @@ end)
 | `RegisterKeyMapping(command, description, 'keyboard', key)` | A key that runs a command; `+command` runs on press and `-command` on release |
 | `BlockGameKeyboard(on)` | The game gets no keyboard while any resource asks it; a stopped resource lets go |
 | `Notify(text, seconds)` | A note in the corner of the screen |
+| `Draw.Text(x, y, text, color)`, `Draw.Line`, `Draw.BoundingBox(entity, color)`... | Shapes and text drawn over the game, on the screen or in the world |
+| `ImGui.Begin(name)`, `ImGui.Button(label)`, `ImGui.SliderFloat(...)`... | Dear ImGui windows; `ImGui.SetInteractive(true)` gives them the mouse and keyboard |
 | `vector3(x, y, z)`, `joaat(text)`, `NativeBuffer(size)`, `GetNativeInfo(name)` | Helpers |
 | `InvokeNative(hash or name, ...)` | A native by its 64-bit hash or name |
 | `Scripting.Wait`, `Scripting.CreateThread`, ... | The same functions under one table |
@@ -113,23 +120,13 @@ entities.
 
 ### Natives
 
-Every native is a global, by its name (`GET_ENTITY_COORDS`) or in PascalCase (`GetEntityCoords`; a part that
-starts with a digit keeps its underscore, `GetGroundZFor_3dCoord`; an unnamed native is `N_0x<hash>`).
+Every native is a global, by its name (`GET_ENTITY_COORDS`) or in PascalCase (`GetEntityCoords`). Before a native
+reaches the game its arguments are checked against the native table, their count and their types: a wrong call is a
+Lua error at the script's line, and the game never sees it. What a native writes behind a pointer comes back after its
+result: `local visible, x, y = GetScreenCoordFromWorldCoord(coords)`.
 
-Before a native reaches the game its arguments are checked against the native table: their count, and their
-types. A wrong call is a Lua error at the script's line, and the game never sees it.
-
-| Table type | From Lua | To Lua |
-| --- | --- | --- |
-| `int`, `unsigned int`, `Any` | integer, boolean, string (hashed with `joaat`) | integer |
-| `BOOL` | boolean or integer | boolean |
-| `float` | number | number |
-| `Entity` | an entity a native returned, or `nil` | entity |
-| `Vector3` | `vector3`, `{x, y, z}`, or three numbers | `vector3` |
-| `Any*` | a `NativeBuffer`, an address, or `nil` for a zeroed scratch buffer returned after the results | |
-
-Entities are values of their own: the game's entity handles are 128 bits. The same entity is always the same
-value, so `==` and table keys work.
+[API.md](API.md) has the whole API, how each native type converts, and how to set up an editor with the annotations
+the runtime writes to `vi-scripting/types`.
 
 ### What keeps the game running
 
@@ -156,8 +153,9 @@ cargo xtask smoke                     # the release runtime started against VIct
 cargo run -p vi-scripting-runtime --example preview   # the console drawn without the game, as a PNG
 ```
 
-`crates/runtime/data/natives.tsv` is generated from the `dist` branch of
-[ragetools/vi-natives](https://github.com/ragetools/vi-natives): `cargo xtask natives <clone or natives.json>`.
+`crates/runtime/data/natives.json` is the `natives.json` of the `dist` branch of
+[ragetools/vi-natives](https://github.com/ragetools/vi-natives), embedded as it is: `cargo xtask natives <clone or
+natives.json>` replaces it and runs the tests that check it.
 
 | Crate | |
 | --- | --- |
