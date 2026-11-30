@@ -1,1 +1,2 @@
 * text=auto eol=lf
+crates/runtime/data/natives.json -diff linguist-generated

@@ -1,32 +1,80 @@
-use std::collections::HashMap;
+pub mod luals;
+
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::sync::OnceLock;
 
-const TABLE: &str = include_str!("../../data/natives.tsv");
+use serde::Deserialize;
 
+const TABLE: &str = include_str!("../../data/natives.json");
+const MAX_RET_CELLS: usize = 32;
+
+/// How a value crosses into a native, whatever its declared type says it means.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Int,
     UInt,
+    Int64,
+    Hash,
     Bool,
     Float,
     Any,
     Pointer,
+    Handle,
     Entity,
+    Vector2,
     Vector3,
+    String,
+    Out(Out),
 }
+
+/// What a native writes behind a pointer it takes, read back once it returns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Out {
+    Int,
+    Hash,
+    Bool,
+    Float,
+    Vector3,
+    Handle,
+}
+
+const HANDLES: [&str; 11] = [
+    "AnimScene",
+    "Blip",
+    "Cam",
+    "FireId",
+    "Interior",
+    "ItemSet",
+    "Pickup",
+    "Player",
+    "Prompt",
+    "ScrHandle",
+    "Volume",
+];
 
 impl Kind {
     pub fn parse(text: &str) -> Option<Self> {
         Some(match text {
             "int" => Self::Int,
             "unsigned int" => Self::UInt,
+            "int64" => Self::Int64,
+            "Hash" => Self::Hash,
             "BOOL" => Self::Bool,
             "float" => Self::Float,
             "Any" => Self::Any,
             "Any*" => Self::Pointer,
-            "Entity" => Self::Entity,
+            "Entity" | "Ped" | "Vehicle" | "Object" => Self::Entity,
+            "Vector2" => Self::Vector2,
             "Vector3" => Self::Vector3,
+            "const char*" => Self::String,
+            "int*" => Self::Out(Out::Int),
+            "Hash*" => Self::Out(Out::Hash),
+            "BOOL*" => Self::Out(Out::Bool),
+            "float*" => Self::Out(Out::Float),
+            "Vector3*" => Self::Out(Out::Vector3),
+            "Blip*" => Self::Out(Out::Handle),
+            handle if HANDLES.contains(&handle) => Self::Handle,
             _ => return None,
         })
     }
@@ -37,19 +85,13 @@ impl Kind {
             _ => 1,
         }
     }
+}
 
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Int => "int",
-            Self::UInt => "unsigned int",
-            Self::Bool => "BOOL",
-            Self::Float => "float",
-            Self::Any => "Any",
-            Self::Pointer => "Any*",
-            Self::Entity => "Entity",
-            Self::Vector3 => "Vector3",
-        }
-    }
+#[derive(Debug)]
+pub struct Param {
+    pub name: &'static str,
+    pub ty: &'static str,
+    pub kind: Kind,
 }
 
 #[derive(Debug)]
@@ -58,11 +100,28 @@ pub struct Native {
     pub namespace: &'static str,
     pub name: &'static str,
     pub ret: Option<Kind>,
+    pub ret_ty: &'static str,
     pub ret_cells: usize,
     pub arg_cells: usize,
-    pub params: Vec<Kind>,
+    pub params: Vec<Param>,
     pub rva: Option<u32>,
     pub confidence: &'static str,
+}
+
+impl Param {
+    /// `p0`, `p1`... stand for a name nobody has found yet.
+    pub fn named(&self) -> bool {
+        !(self.name.starts_with('p') && self.name[1..].bytes().all(|b| b.is_ascii_digit()))
+    }
+
+    /// Its type, and its name when it has one: `Entity`, `Ped ped`.
+    pub fn label(&self) -> String {
+        if self.named() {
+            format!("{} {}", self.ty, self.name)
+        } else {
+            self.ty.to_owned()
+        }
+    }
 }
 
 impl Native {
@@ -73,14 +132,8 @@ impl Native {
 
 impl fmt::Display for Native {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let params: Vec<&str> = self.params.iter().map(|k| k.label()).collect();
-        write!(
-            f,
-            "{} {}({})",
-            self.ret.map_or("void", Kind::label),
-            self.name,
-            params.join(", ")
-        )
+        let params: Vec<String> = self.params.iter().map(Param::label).collect();
+        write!(f, "{} {}({})", self.ret_ty, self.name, params.join(", "))
     }
 }
 
@@ -154,43 +207,108 @@ impl From<Vec<Native>> for Db {
     }
 }
 
+#[derive(Deserialize)]
+struct RawNative<'a> {
+    #[serde(borrow)]
+    name: &'a str,
+    #[serde(borrow, default)]
+    confidence: Option<&'a str>,
+    #[serde(borrow)]
+    return_type: &'a str,
+    #[serde(borrow)]
+    params: Vec<RawParam<'a>>,
+    #[serde(borrow, default)]
+    research: Research<'a>,
+}
+
+#[derive(Deserialize)]
+struct RawParam<'a> {
+    #[serde(borrow, rename = "type")]
+    ty: &'a str,
+    #[serde(borrow)]
+    name: &'a str,
+}
+
+#[derive(Deserialize, Default)]
+struct Research<'a> {
+    #[serde(borrow, default)]
+    rva: Option<&'a str>,
+    arg_cells: Option<usize>,
+    return_cells: Option<usize>,
+}
+
+fn hex(text: &str) -> Option<u64> {
+    let digits = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X"))?;
+    u64::from_str_radix(digits, 16).ok()
+}
+
+fn native(namespace: &'static str, id: &str, raw: RawNative<'static>) -> Result<Native, String> {
+    let bad = |what: String| format!("natives.json {namespace} {id} {}: {what}", raw.name);
+    let id = hex(id).ok_or_else(|| bad("bad id".into()))?;
+    if raw.name.is_empty() || !raw.name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return Err(bad("unexpected name".into()));
+    }
+    let params = raw
+        .params
+        .iter()
+        .map(|p| {
+            Kind::parse(p.ty)
+                .map(|kind| Param { name: p.name, ty: p.ty, kind })
+                .ok_or_else(|| bad(format!("unknown parameter type {}", p.ty)))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let ret = match raw.return_type {
+        "void" => None,
+        other => Some(Kind::parse(other).ok_or_else(|| bad(format!("unknown return type {other}")))?),
+    };
+    let filled: usize = params.iter().map(|p| p.kind.cells()).sum();
+    let arg_cells = raw.research.arg_cells.unwrap_or(filled);
+    if arg_cells != filled {
+        return Err(bad(format!(
+            "its parameters fill {filled} cells, the game reads {arg_cells}"
+        )));
+    }
+    let ret_cells = raw
+        .research
+        .return_cells
+        .unwrap_or_else(|| ret.map_or(0, Kind::cells));
+    if ret_cells > MAX_RET_CELLS {
+        return Err(bad(format!("{ret_cells} return cells")));
+    }
+    Ok(Native {
+        id,
+        namespace,
+        name: raw.name,
+        ret,
+        ret_ty: raw.return_type,
+        ret_cells,
+        arg_cells,
+        params,
+        rva: raw.research.rva.and_then(hex).and_then(|v| u32::try_from(v).ok()),
+        confidence: raw.confidence.unwrap_or("unknown"),
+    })
+}
+
 impl Db {
+    /// The table as ragetools/vi-natives publishes it: `{NAMESPACE: {"0x<id>": native}}`.
     pub fn parse(text: &'static str) -> Result<Self, String> {
+        let raw: BTreeMap<&'static str, BTreeMap<&'static str, RawNative<'static>>> =
+            serde_json::from_str(text).map_err(|e| format!("natives.json: {e}"))?;
         let mut natives = Vec::new();
-        for (number, line) in text.lines().enumerate() {
-            if line.is_empty() || line.starts_with('#') {
-                continue;
+        for (namespace, entries) in raw {
+            for (id, entry) in entries {
+                natives.push(native(namespace, id, entry)?);
             }
-            let bad = |what: &str| format!("natives.tsv line {}: {what}", number + 1);
-            let f: Vec<&'static str> = line.split('\t').collect();
-            if f.len() != 9 {
-                return Err(bad("expected 9 fields"));
-            }
-            let params = if f[6].is_empty() {
-                Vec::new()
-            } else {
-                f[6].split(',')
-                    .map(|p| Kind::parse(p).ok_or_else(|| bad(&format!("unknown type {p}"))))
-                    .collect::<Result<Vec<_>, _>>()?
-            };
-            let native = Native {
-                id: u64::from_str_radix(f[0], 16).map_err(|_| bad("bad id"))?,
-                namespace: f[1],
-                name: f[2],
-                ret: match f[3] {
-                    "void" => None,
-                    other => Some(Kind::parse(other).ok_or_else(|| bad("unknown return type"))?),
-                },
-                ret_cells: f[4].parse().map_err(|_| bad("bad return cells"))?,
-                arg_cells: f[5].parse().map_err(|_| bad("bad argument cells"))?,
-                params,
-                rva: u32::from_str_radix(f[7], 16).ok(),
-                confidence: f[8],
-            };
-            if native.params.iter().map(|k| k.cells()).sum::<usize>() != native.arg_cells {
-                return Err(bad("the parameters do not fill the argument cells"));
-            }
-            natives.push(native);
+        }
+        natives.sort_by(|a, b| (a.namespace, a.name).cmp(&(b.namespace, b.name)));
+        let mut names = HashSet::new();
+        let duplicates: Vec<&str> = natives
+            .iter()
+            .filter(|n| !names.insert(n.name))
+            .map(|n| n.name)
+            .collect();
+        if !duplicates.is_empty() {
+            return Err(format!("natives.json: duplicate names {}", duplicates.join(", ")));
         }
         Ok(Self::from(natives))
     }
@@ -320,7 +438,8 @@ mod tests {
         assert!(db.len() > 6000, "{} natives", db.len());
         let coords = db.find("GET_ENTITY_COORDS").unwrap();
         assert_eq!(coords.id, 0x6C66_0BB2_5792_A0F9);
-        assert_eq!(coords.params, [Kind::Entity, Kind::Bool]);
+        let kinds: Vec<Kind> = coords.params.iter().map(|p| p.kind).collect();
+        assert_eq!(kinds, [Kind::Entity, Kind::Bool]);
         assert_eq!(
             (coords.arg_cells, coords.ret, coords.ret_cells),
             (3, Some(Kind::Vector3), 2)
@@ -330,6 +449,22 @@ mod tests {
             coords.to_string(),
             "Vector3 GET_ENTITY_COORDS(Entity, BOOL)"
         );
+    }
+
+    #[test]
+    fn typed_handles_pointers_and_strings_have_a_kind() {
+        let db = db();
+        let ped = db.find("PLAYER_PED_ID").unwrap();
+        assert_eq!((ped.ret, ped.ret_ty, ped.ret_cells), (Some(Kind::Entity), "Ped", 2));
+        let kinds = |name: &str| -> Vec<Kind> {
+            db.find(name).unwrap().params.iter().map(|p| p.kind).collect()
+        };
+        assert_eq!(
+            kinds("_PARSEDDATA_TRY_GET_VECTOR"),
+            [Kind::Int, Kind::Hash, Kind::Out(Out::Vector3), Kind::Int]
+        );
+        assert_eq!(kinds("_PRINT_LINE"), [Kind::String]);
+        assert_eq!(Kind::parse("NotAType"), None);
     }
 
     #[test]
