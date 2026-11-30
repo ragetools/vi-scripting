@@ -7,7 +7,7 @@ use std::process::{Command, ExitCode};
 const USAGE: &str = "\
 usage: cargo xtask <task>
 
-  natives <natives.json | vi-natives clone>   regenerate crates/runtime/data/natives.tsv
+  natives <natives.json | vi-natives clone>   replace crates/runtime/data/natives.json and check it
   dist                                        build the release runtime and launcher into dist/
   install <game folder>                       dist, then copy it next to victory.exe
   smoke [victory-image dll]                   load the release runtime against a cached game image";
@@ -39,9 +39,14 @@ pub fn root() -> PathBuf {
 }
 
 pub fn cargo(args: &[&str]) -> Result<(), String> {
+    cargo_with(args, &[])
+}
+
+fn cargo_with(args: &[&str], env: &[(&str, &str)]) -> Result<(), String> {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let status = Command::new(cargo)
         .args(args)
+        .envs(env.iter().copied())
         .current_dir(root())
         .status()
         .map_err(|e| format!("cargo: {e}"))?;
@@ -61,15 +66,21 @@ fn copy(from: &Path, to: &Path) -> Result<(), String> {
         .map_err(|e| format!("copying {} to {}: {e}", from.display(), to.display()))
 }
 
+/// Dear ImGui's asserts are built out of what ships: inside the game's Present, a failed one aborts the game.
+const RELEASE_CXXFLAGS: (&str, &str) = ("CXXFLAGS_x86_64_pc_windows_msvc", "/DNDEBUG");
+
 fn dist() -> Result<PathBuf, String> {
-    cargo(&[
-        "build",
-        "--release",
-        "-p",
-        "vi-scripting-runtime",
-        "-p",
-        "vi-scripting-launcher",
-    ])?;
+    cargo_with(
+        &[
+            "build",
+            "--release",
+            "-p",
+            "vi-scripting-runtime",
+            "-p",
+            "vi-scripting-launcher",
+        ],
+        &[RELEASE_CXXFLAGS],
+    )?;
     let release = root().join("target").join("release");
     let dist = root().join("dist");
     copy(

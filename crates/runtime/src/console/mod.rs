@@ -4,6 +4,7 @@ pub mod colors;
 pub mod commands;
 pub mod complete;
 pub mod render;
+pub mod scripts;
 pub mod ui;
 
 use std::collections::VecDeque;

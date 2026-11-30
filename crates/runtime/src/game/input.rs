@@ -116,6 +116,35 @@ pub fn hold(holder: Holder, devices: u32) {
     HELD.store(devices, Ordering::Release);
 }
 
+/// Why a resource takes devices from the game: `BlockGameKeyboard`, or an interactive ImGui window.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Purpose {
+    Keyboard,
+    Ui,
+}
+
+static TAKEN: Mutex<Vec<(String, Purpose, u32)>> = Mutex::new(Vec::new());
+
+/// The devices `resource` takes from the game for `purpose` (0 gives them back); the scripts hold what all
+/// resources take together.
+pub fn take(resource: &str, purpose: Purpose, devices: u32) {
+    let mut taken = TAKEN.lock().unwrap_or_else(|e| e.into_inner());
+    taken.retain(|(r, p, _)| !(r == resource && *p == purpose));
+    if devices != 0 {
+        taken.push((resource.to_owned(), purpose, devices));
+    }
+    hold(Holder::Scripts, taken.iter().fold(0, |all, t| all | t.2));
+}
+
+/// True while any resource takes devices for `purpose`.
+pub fn taken(purpose: Purpose) -> bool {
+    TAKEN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|t| t.1 == purpose)
+}
+
 fn holds(device: u32) -> bool {
     HELD.load(Ordering::Acquire) & device != 0
 }

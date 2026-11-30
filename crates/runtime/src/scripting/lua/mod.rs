@@ -4,8 +4,11 @@
 
 mod api;
 pub mod convert;
+mod imgui;
 mod natives;
 pub mod types;
+
+pub use imgui::annotations as imgui_annotations;
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -96,6 +99,7 @@ pub struct Shared {
     lua: WeakLua,
     cpu_ns: AtomicU64,
     native_calls: AtomicU64,
+    ui: Mutex<self::imgui::Recorder>,
 }
 
 fn text_of(error: &mlua::Error) -> String {
@@ -181,15 +185,38 @@ impl Shared {
             HookTriggers::new().every_nth_instruction(HOOK_EVERY),
             move |_, _| budget.check(),
         );
+        let depth = lock(&self.ui).depth();
         let armed = self.budget.arm();
         let result = timed(&self.cpu_ns, || thread.resume::<MultiValue>(args));
         drop(armed);
-        match result {
+        let outcome = match result {
             Ok(values) if thread.status() == ThreadStatus::Resumable => {
                 Ok(Outcome::Waiting(wait_of(&values)))
             }
             Ok(values) => Ok(Outcome::Done(values)),
             Err(e) => Err(describe(&e)),
+        };
+        self.check_ui(depth, outcome.is_err());
+        outcome
+    }
+
+    /// A failed thread takes the resource's drawing down with it, and so does one that leaves an ImGui scope
+    /// open when it waits or ends.
+    fn check_ui(&self, depth: usize, failed: bool) {
+        let mut ui = lock(&self.ui);
+        if failed {
+            ui.fail(&self.resource);
+            return;
+        }
+        if ui.depth() <= depth {
+            return;
+        }
+        let problem = ui.unclosed("Wait() or the end of its thread");
+        ui.fail(&self.resource);
+        let problem = problem.and_then(|p| ui.first_report(p));
+        drop(ui);
+        if let Some(problem) = problem {
+            self.report(&problem);
         }
     }
 
@@ -270,6 +297,7 @@ impl Instance {
             lua: lua.weak(),
             cpu_ns: AtomicU64::new(0),
             native_calls: AtomicU64::new(0),
+            ui: Mutex::default(),
         });
         api::install(&lua, &shared).map_err(|e| describe(&e))?;
         Ok(Self { lua, shared })
@@ -331,6 +359,15 @@ impl Instance {
     }
 
     pub fn tick(&self, now: Instant) {
+        lock(&self.shared.ui).begin_tick(&self.shared.resource);
+        self.run_due(now);
+        let problem = lock(&self.shared.ui).finish_tick(&self.shared.resource);
+        if let Some(problem) = problem {
+            self.shared.report(&problem);
+        }
+    }
+
+    fn run_due(&self, now: Instant) {
         let due: Vec<Task> = {
             let mut tasks = lock(&self.shared.tasks);
             let (due, later) = std::mem::take(&mut *tasks)

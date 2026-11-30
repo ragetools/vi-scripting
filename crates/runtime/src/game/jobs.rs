@@ -3,13 +3,10 @@
 //! wait never ends and the game freezes. Reading the same job state first tells whether the call would wait
 //! (build 1794606036).
 
-use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
-use windows::Win32::System::Threading::GetCurrentProcess;
-
 use super::natives::guarded;
+use super::read;
 
 const BUILD: u32 = 1_794_606_036;
 /// `object*(const ref16*)`: the engine object behind an entity, or null.
@@ -52,24 +49,6 @@ pub fn init(base: usize, size: usize, build: u32) -> Result<(), String> {
     }
     RESOLVE.store(base + ENTITY_RESOLVE, Ordering::Release);
     Ok(())
-}
-
-fn read<T: Copy + Default>(address: u64) -> Option<T> {
-    if address == 0 {
-        return None;
-    }
-    let mut out = T::default();
-    let mut got = 0usize;
-    let ok = unsafe {
-        ReadProcessMemory(
-            GetCurrentProcess(),
-            address as *const c_void,
-            (&mut out as *mut T).cast(),
-            size_of::<T>(),
-            Some(&mut got),
-        )
-    };
-    (ok.is_ok() && got == size_of::<T>()).then_some(out)
 }
 
 /// The component of an entity id in the engine's archetype tables (game+0x4D9FA60).

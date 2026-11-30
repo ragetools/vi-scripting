@@ -6,9 +6,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use imgui::{
-    Condition, FontConfig, FontSource, HistoryDirection, InputTextCallback,
+    BackendFlags, Condition, FontConfig, FontSource, HistoryDirection, InputTextCallback,
     InputTextCallbackHandler, Key, ListClipper, MouseButton, StyleColor, StyleVar, TableFlags,
-    TextCallbackData, WindowFlags,
+    TextCallbackData, WindowFlags, sys,
 };
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12GraphicsCommandList};
@@ -23,8 +23,9 @@ use super::commands::{self, BUILTINS};
 use super::complete::{Completion, complete};
 use super::lock;
 use super::render::Renderer;
+use super::scripts::Replay;
 use crate::log::{Level, Line};
-use crate::scripting::{ResourceView, Snapshot};
+use crate::scripting::{ResourceView, Snapshot, draw};
 
 const CHANNEL: usize = 16;
 const SUGGESTIONS: usize = 8;
@@ -48,9 +49,15 @@ enum Input {
 
 static INPUT: Mutex<Vec<Input>> = Mutex::new(Vec::new());
 static F8_DOWN: AtomicBool = AtomicBool::new(false);
+static TYPING: AtomicBool = AtomicBool::new(false);
+
+/// Dear ImGui takes the keys and the mouse while the console is open or a script's window asks for them.
+fn takes_input() -> bool {
+    super::is_open() || draw::interactive()
+}
 
 /// A key from the game window: F8 opens and closes the console, the rest is the console's while it is open
-/// and the scripts' otherwise.
+/// and the scripts' otherwise; keys typed into a script's text field do not reach its key bindings.
 pub fn key(vk: u32, down: bool) {
     if vk == u32::from(VK_F8.0) {
         let was = F8_DOWN.swap(down, Ordering::AcqRel);
@@ -59,8 +66,10 @@ pub fn key(vk: u32, down: bool) {
         }
         return;
     }
-    crate::keys::event(vk, down);
-    if !super::is_open() {
+    if !down || !TYPING.load(Ordering::Acquire) {
+        crate::keys::event(vk, down);
+    }
+    if !takes_input() {
         return;
     }
     let mut queue = lock(&INPUT);
@@ -85,7 +94,7 @@ pub fn key(vk: u32, down: bool) {
 }
 
 pub fn wheel(notches: f32) {
-    if super::is_open() {
+    if takes_input() {
         lock(&INPUT).push(Input::Wheel(notches));
     }
 }
@@ -148,7 +157,9 @@ struct Ui {
     failed: bool,
     last: Instant,
     was_open: bool,
+    was_feeding: bool,
     view: View,
+    scripts: Replay,
 }
 
 struct Cell(Ui);
@@ -174,16 +185,21 @@ impl Ui {
         if scale > 1.0 {
             ctx.style_mut().scale_all_sizes(scale);
         }
+        ctx.io_mut()
+            .backend_flags
+            .insert(BackendFlags::RENDERER_HAS_VTX_OFFSET);
         Self {
             ctx,
             renderer: None,
             failed: false,
             last: Instant::now(),
             was_open: false,
+            was_feeding: false,
             view: View {
                 resources: true,
                 ..View::default()
             },
+            scripts: Replay::default(),
         }
     }
 }
@@ -246,12 +262,25 @@ fn feed(ctx: &mut imgui::Context, frame: &Frame) {
     }
 }
 
-/// One frame of the console over the game, recorded into the frame's command list.
+/// No mouse over any window and no key held: what Dear ImGui is told when the input goes back to the game.
+fn let_go(io: &mut imgui::Io) {
+    io.mouse_draw_cursor = false;
+    io.add_mouse_pos_event([-f32::MAX, -f32::MAX]);
+    io.add_mouse_button_event(MouseButton::Left, false);
+    io.add_mouse_button_event(MouseButton::Right, false);
+    unsafe { sys::ImGuiIO_ClearInputKeys(sys::igGetIO()) };
+}
+
+/// One frame of the console and the scripts' windows over the game, recorded into the frame's command list.
 pub fn render(frame: &Frame) {
     let open = super::is_open();
     let toast = if open { None } else { super::current_toast() };
-    if !open && toast.is_none() {
+    draw::set_display([frame.width as f32, frame.height as f32]);
+    let lists = draw::lists();
+    let drawing = lists.iter().any(|p| !p.list.cmds.is_empty());
+    if !open && toast.is_none() && !drawing {
         lock(&INPUT).clear();
+        TYPING.store(false, Ordering::Release);
         return;
     }
     let mut slot = lock(&UI);
@@ -276,32 +305,42 @@ pub fn render(frame: &Frame) {
         io.delta_time = (now - ui.last).as_secs_f32().clamp(1.0 / 1000.0, 0.25);
     }
     ui.last = now;
-    if open {
-        if !ui.was_open {
-            ui.view.focus = true;
-            ui.view.follow = true;
-        }
+    if open && !ui.was_open {
+        ui.view.focus = true;
+        ui.view.follow = true;
+    }
+    let feeding = takes_input();
+    if feeding {
         feed(&mut ui.ctx, frame);
     } else {
         lock(&INPUT).clear();
-        ui.ctx.io_mut().mouse_draw_cursor = false;
+        if ui.was_feeding {
+            let_go(ui.ctx.io_mut());
+        }
     }
     ui.was_open = open;
+    ui.was_feeding = feeding;
     let snapshot = crate::host::snapshot();
     let Ui {
         ctx,
         renderer,
         view,
         failed,
+        scripts,
         ..
     } = ui;
     let size = ctx.io().display_size;
     let imgui_frame = ctx.new_frame();
+    scripts.draw(&lists);
     if open {
         draw_console(imgui_frame, view, &snapshot, size);
     } else if let Some(toast) = &toast {
         draw_toast(imgui_frame, toast);
     }
+    TYPING.store(
+        feeding && !open && ctx.io().want_text_input,
+        Ordering::Release,
+    );
     let draw_data = ctx.render();
     if let Some(r) = renderer
         && let Err(e) = r.render(frame.list, frame.format, draw_data)

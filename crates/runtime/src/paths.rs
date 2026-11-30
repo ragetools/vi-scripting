@@ -17,7 +17,7 @@ pub struct Paths {
 
 static PATHS: OnceLock<Paths> = OnceLock::new();
 
-const DEFAULTS: [(&str, &str); 7] = [
+const DEFAULTS: [(&str, &str); 11] = [
     ("autoexec.cfg", include_str!("../assets/autoexec.cfg")),
     (
         "resources/[examples]/hello/manifest.lua",
@@ -43,7 +43,26 @@ const DEFAULTS: [(&str, &str); 7] = [
         "resources/[examples]/noclip/main.lua",
         include_str!("../assets/resources/[examples]/noclip/main.lua"),
     ),
+    (
+        "resources/[examples]/imgui/manifest.lua",
+        include_str!("../assets/resources/[examples]/imgui/manifest.lua"),
+    ),
+    (
+        "resources/[examples]/imgui/main.lua",
+        include_str!("../assets/resources/[examples]/imgui/main.lua"),
+    ),
+    (
+        "resources/[examples]/esp/manifest.lua",
+        include_str!("../assets/resources/[examples]/esp/manifest.lua"),
+    ),
+    (
+        "resources/[examples]/esp/main.lua",
+        include_str!("../assets/resources/[examples]/esp/main.lua"),
+    ),
 ];
+
+const SCRIPTING_TYPES: &str = include_str!("../assets/types/scripting.lua");
+const IMGUI_TYPES: &str = include_str!("../assets/types/imgui.lua");
 
 pub fn init(root: PathBuf) -> &'static Paths {
     PATHS.get_or_init(|| Paths {
@@ -100,5 +119,30 @@ pub fn write_defaults(paths: &Paths) -> Vec<String> {
         }
     }
     let _ = std::fs::create_dir_all(&paths.resources);
+    written
+}
+
+/// The editor annotations of the API and of this runtime's native table, rewritten when they changed.
+pub fn write_types(paths: &Paths) -> Vec<String> {
+    let imgui = format!("{IMGUI_TYPES}{}", crate::scripting::imgui_annotations());
+    let natives = crate::natives::luals::annotations(crate::natives::db());
+    let files = [
+        ("types/scripting.lua", SCRIPTING_TYPES),
+        ("types/imgui.lua", imgui.as_str()),
+        ("types/natives.lua", natives.as_str()),
+    ];
+    let mut written = Vec::new();
+    for (relative, content) in files {
+        let path = paths.root.join(relative);
+        if std::fs::read(&path).is_ok_and(|old| old == content.as_bytes()) {
+            continue;
+        }
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if std::fs::write(&path, content).is_ok() {
+            written.push(relative.to_owned());
+        }
+    }
     written
 }

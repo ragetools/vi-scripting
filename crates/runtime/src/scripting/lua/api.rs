@@ -80,12 +80,12 @@ end
 
 const WRAP: &str = "vi.wrap";
 
-fn ok(mut values: MultiValue) -> mlua::Result<MultiValue> {
+pub(super) fn ok(mut values: MultiValue) -> mlua::Result<MultiValue> {
     values.push_front(LuaValue::Boolean(true));
     Ok(values)
 }
 
-fn failed(lua: &Lua, message: &str) -> mlua::Result<MultiValue> {
+pub(super) fn failed(lua: &Lua, message: &str) -> mlua::Result<MultiValue> {
     Ok(MultiValue::from_vec(vec![
         LuaValue::Boolean(false),
         LuaValue::String(lua.create_string(message)?),
@@ -458,5 +458,6 @@ pub fn install(lua: &Lua, shared: &Arc<Shared>) -> mlua::Result<()> {
     g.set_metatable(Some(meta));
 
     let wrap: Function = lua.load(PRELUDE).set_name("=prelude").call(())?;
-    lua.set_named_registry_value(WRAP, wrap)
+    lua.set_named_registry_value(WRAP, wrap.clone())?;
+    super::imgui::install(lua, shared, &wrap)
 }

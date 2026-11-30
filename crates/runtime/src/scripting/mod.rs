@@ -1,6 +1,7 @@
 //! Resources: folders of scripts that start, stop and restart on their own, each in its own Lua state, talking
 //! to one another through events, exports and console commands.
 
+pub mod draw;
 mod lua;
 pub mod manifest;
 pub mod registry;
@@ -12,6 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use manifest::Manifest;
+pub use lua::imgui_annotations;
 pub use registry::{Callable, Registry, State};
 pub use value::Value;
 
@@ -304,6 +306,7 @@ impl Scripting {
             .trigger("onResourceStop", &[Value::Str(name.to_owned())]);
         self.registry.forget(name);
         self.running.remove(name);
+        draw::forget(name);
         self.registry.set_state(name, State::Stopped);
         self.log(Level::Info, format!("Stopped resource ^3{name}^0"));
         Ok(())

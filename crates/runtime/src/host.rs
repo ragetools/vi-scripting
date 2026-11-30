@@ -43,6 +43,9 @@ pub fn install(root: PathBuf, backend: Arc<dyn Backend>) -> &'static Paths {
     for file in paths::write_defaults(paths) {
         console::info("vi-scripting", format!("created {file}"));
     }
+    for file in paths::write_types(paths) {
+        console::info("vi-scripting", format!("wrote {file}"));
+    }
     let _ = BACKEND.set(backend);
     count_bound();
     paths

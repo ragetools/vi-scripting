@@ -20,7 +20,6 @@ struct Binding {
 }
 
 static BINDINGS: Mutex<Vec<Binding>> = Mutex::new(Vec::new());
-static BLOCKERS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -169,26 +168,14 @@ pub fn bindings() -> Vec<(u8, String, String, String)> {
 
 /// While any resource asks it, the game gets no keyboard (the console's own hold is apart).
 pub fn block(resource: &str, on: bool) {
-    let mut blockers = lock(&BLOCKERS);
-    blockers.retain(|r| r != resource);
-    if on {
-        blockers.push(resource.to_owned());
-    }
-    let devices = if blockers.is_empty() {
-        0
-    } else {
-        input::CAPTURE_KEYBOARD
-    };
-    drop(blockers);
-    input::hold(input::Holder::Scripts, devices);
+    let devices = if on { input::CAPTURE_KEYBOARD } else { 0 };
+    input::take(resource, input::Purpose::Keyboard, devices);
 }
 
 /// Drops what `resource` asked for: its key bindings and its hold on the keyboard.
 pub fn forget(resource: &str) {
     lock(&BINDINGS).retain(|b| b.resource != resource);
-    if lock(&BLOCKERS).iter().any(|r| r == resource) {
-        block(resource, false);
-    }
+    block(resource, false);
 }
 
 #[cfg(test)]

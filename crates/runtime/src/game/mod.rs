@@ -1,3 +1,4 @@
+pub mod camera;
 pub mod faults;
 pub mod hook;
 pub mod input;
@@ -16,6 +17,9 @@ use std::time::Instant;
 use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12GraphicsCommandList};
 use windows::Win32::Graphics::Dxgi::IDXGISwapChain1;
 use windows::core::Interface;
+
+use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+use windows::Win32::System::Threading::GetCurrentProcess;
 
 use crate::console;
 use crate::natives::{Backend, Failure, db};
@@ -172,6 +176,7 @@ pub fn start(info: &TitleInfo) -> Result<(), String> {
         jobs::init(base, size, build)
             .map(|()| "SET_ENTITY_COORDS on a ped waits for its update jobs: checked first".into()),
     );
+    report("camera", camera::init(base, size, build));
     let hooked = report("tick", unsafe {
         tick::install(base, size, crate::host::tick)
     });
@@ -187,4 +192,23 @@ pub fn start(info: &TitleInfo) -> Result<(), String> {
             .map(|()| "waiting for the game window".into()),
     );
     Ok(())
+}
+
+/// A value of the game's memory, or `None` where nothing readable is mapped.
+pub(crate) fn read<T: Copy + Default>(address: u64) -> Option<T> {
+    if address == 0 {
+        return None;
+    }
+    let mut out = T::default();
+    let mut got = 0usize;
+    let ok = unsafe {
+        ReadProcessMemory(
+            GetCurrentProcess(),
+            address as *const c_void,
+            (&mut out as *mut T).cast(),
+            size_of::<T>(),
+            Some(&mut got),
+        )
+    };
+    (ok.is_ok() && got == size_of::<T>()).then_some(out)
 }

@@ -1,8 +1,10 @@
 use std::path::Path;
 
 use crate::console;
-use crate::natives::db;
+use crate::natives::{db, vec3_cells};
 use crate::scripting::Scripting;
+use crate::game::camera::{self, Source};
+use crate::scripting::draw::{self, Fov, View};
 
 pub struct Builtin {
     pub name: &'static str,
@@ -10,7 +12,7 @@ pub struct Builtin {
     pub help: &'static str,
 }
 
-pub const BUILTINS: [Builtin; 15] = [
+pub const BUILTINS: [Builtin; 16] = [
     Builtin {
         name: "help",
         args: "",
@@ -85,6 +87,11 @@ pub const BUILTINS: [Builtin; 15] = [
         name: "perf",
         args: "",
         help: "What the runtime cost the game since the last perf",
+    },
+    Builtin {
+        name: "drawcheck",
+        args: "[render | game | tick | fov reading]",
+        help: "Compare Draw's world projection with the game's; with a source or a reading, use it",
     },
 ];
 
@@ -410,6 +417,123 @@ fn native(scripting: &mut Scripting, rest: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Points ahead of the camera projected by Draw from each camera source and reading of the field of view, and
+/// by the game: the distance in pixels says which is right.
+fn drawcheck(scripting: &Scripting, args: &[String]) -> Result<(), String> {
+    if let Some(wanted) = args.first() {
+        if let Some(source) = Source::ALL.into_iter().find(|s| s.name() == wanted) {
+            camera::set_source(source);
+            console::info(
+                "drawcheck",
+                format!("Draw now takes its camera from {}", source.name()),
+            );
+            return Ok(());
+        }
+        let fov = Fov::ALL
+            .into_iter()
+            .find(|f| f.name() == wanted)
+            .ok_or_else(|| {
+                let names: Vec<&str> = Source::ALL
+                    .iter()
+                    .map(|s| s.name())
+                    .chain(Fov::ALL.iter().map(|f| f.name()))
+                    .collect();
+                format!("usage: drawcheck [{}]", names.join(" | "))
+            })?;
+        draw::set_fov(fov);
+        console::info(
+            "drawcheck",
+            format!("the field of view now reads as {}", fov.name()),
+        );
+        return Ok(());
+    }
+    console::info("drawcheck", camera::describe());
+    let [w, h] = draw::metrics().display;
+    if w <= 0.0 || h <= 0.0 {
+        return Err("no frame drawn yet: the screen size is not known".into());
+    }
+    let backend = scripting.registry().natives.clone();
+    let camera = draw::read_camera(backend.as_ref())?;
+    console::info(
+        "drawcheck",
+        format!(
+            "camera at {:.2?}, rotation {:.4?}, field of view {:.4}, screen {w}x{h}",
+            camera.position, camera.rotation, camera.fov
+        ),
+    );
+    let [right, forward, up] = draw::axes(camera.rotation);
+    let mut game = Vec::new();
+    for [x, z] in [
+        [0.0, 0.0],
+        [-3.0, 0.0],
+        [3.0, 0.0],
+        [0.0, -2.0],
+        [0.0, 2.0],
+        [-3.0, 2.0],
+        [3.0, -2.0],
+    ] {
+        let point: [f32; 3] = std::array::from_fn(|k| {
+            camera.position[k] + forward[k] * 10.0 + right[k] * x + up[k] * z
+        });
+        let (mut sx, mut sy) = ([0f32; 4], [0f32; 4]);
+        let [lo, hi] = vec3_cells(point);
+        let mut ret = [0u64];
+        draw::call(
+            backend.as_ref(),
+            "GET_SCREEN_COORD_FROM_WORLD_COORD",
+            &[lo, hi, sx.as_mut_ptr() as u64, sy.as_mut_ptr() as u64],
+            &mut ret,
+        )?;
+        let visible = ret[0] & 0xFF != 0;
+        console::info(
+            "drawcheck",
+            format!(
+                "{point:.2?}: the game says visible {visible}, at {:.4} {:.4} ({:.1} {:.1} px)",
+                sx[0],
+                sy[0],
+                sx[0] * w,
+                sy[0] * h
+            ),
+        );
+        if visible {
+            game.push((point, [sx[0] * w, sy[0] * h]));
+        }
+    }
+    if game.is_empty() {
+        return Err("the game showed none of the points: nothing to compare".into());
+    }
+    let in_use = camera::source();
+    let mut views: Vec<(String, Option<View>, bool)> = [Source::Render, Source::Game]
+        .into_iter()
+        .map(|s| (s.name().to_owned(), draw::game_view(s, [w, h]), s == in_use))
+        .collect();
+    views.extend(Fov::ALL.into_iter().map(|fov| {
+        let used = in_use == Source::Tick && fov == draw::fov();
+        (format!("tick, {}", fov.name()), View::new(&camera, [w, h], fov), used)
+    }));
+    for (name, view, used) in views {
+        let Some(view) = view else {
+            console::info("drawcheck", format!("{name}: no projection"));
+            continue;
+        };
+        let errors: Vec<f32> = game
+            .iter()
+            .map(|(point, [gx, gy])| {
+                view.project(*point)
+                    .map_or(f32::INFINITY, |[x, y]| (x - gx).hypot(y - gy))
+            })
+            .collect();
+        let worst = errors.iter().copied().fold(0.0, f32::max);
+        let mean = errors.iter().sum::<f32>() / errors.len() as f32;
+        let used = if used { "  (in use)" } else { "" };
+        console::info(
+            "drawcheck",
+            format!("{name}: {mean:.1} px off on average, {worst:.1} px at worst{used}"),
+        );
+    }
+    Ok(())
+}
+
 /// The lines of a command file, run one after the other; `#` and `//` start comments.
 pub fn exec(scripting: &mut Scripting, path: &Path) -> Result<usize, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -453,6 +577,7 @@ pub fn run(scripting: &mut Scripting, line: &str) {
             Ok(())
         }
         "lua" => lua(scripting, &rest),
+        "drawcheck" => drawcheck(scripting, &args),
         "native" => native(scripting, &rest),
         "exec" => match crate::paths::get() {
             Some(paths) => exec(scripting, &paths.root.join(rest.trim()))
