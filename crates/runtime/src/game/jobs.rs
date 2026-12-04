@@ -96,17 +96,23 @@ fn ped_busy(base: u64, ped: u64) -> Result<bool, String> {
     Ok(false)
 }
 
+/// The engine object behind an entity, 0 when it has none, through the game's own resolver. Only on the game's
+/// script thread.
+pub fn entity_object(lo: u64, hi: u64) -> Result<u64, String> {
+    let resolve = RESOLVE.load(Ordering::Acquire);
+    if resolve == 0 {
+        return Err("the entity resolver is not available in this game build".into());
+    }
+    let reference = [lo, hi];
+    unsafe { guarded(resolve, reference.as_ptr() as usize) }
+        .map(|object| object as u64)
+        .map_err(|code| format!("resolving the entity faulted ({code:#010X})"))
+}
+
 /// Before SET_ENTITY_COORDS: an error when the entity is a ped whose jobs would make it wait, or whose job
 /// state cannot be read. Only on the game's script thread.
 pub fn coords_guard(lo: u64, hi: u64) -> Result<(), String> {
-    let resolve = RESOLVE.load(Ordering::Acquire);
-    if resolve == 0 {
-        return Err("the ped job check is not available in this game build".into());
-    }
-    let reference = [lo, hi];
-    let object = unsafe { guarded(resolve, reference.as_ptr() as usize) }
-        .map_err(|code| format!("resolving the entity faulted ({code:#010X})"))?
-        as u64;
+    let object = entity_object(lo, hi)?;
     if object == 0 || read::<u8>(object + KIND) != Some(KIND_PED) {
         return Ok(());
     }

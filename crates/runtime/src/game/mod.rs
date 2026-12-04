@@ -5,6 +5,7 @@ pub mod input;
 pub mod jobs;
 pub mod natives;
 pub mod present;
+pub mod script;
 pub mod tick;
 
 use std::ffi::c_void;
@@ -37,6 +38,7 @@ pub struct TitleInfo {
 static NATIVES: OnceLock<natives::Natives> = OnceLock::new();
 static BUILD: AtomicU32 = AtomicU32::new(0);
 static BOUND: AtomicUsize = AtomicUsize::new(0);
+static BASE: AtomicUsize = AtomicUsize::new(0);
 static TICK_HOOKED: AtomicBool = AtomicBool::new(false);
 static OVERLAY: AtomicBool = AtomicBool::new(false);
 
@@ -76,6 +78,9 @@ impl Backend for GameNatives {
             .ok_or_else(|| Failure::Refused("no handler for this native in the game".into()))?;
         let native = db().by_id(id);
         let name = native.map_or("a native", |n| n.name);
+        if let Some(why) = script::refusal(name, args) {
+            return Err(Failure::Refused(why));
+        }
         if name == "SET_ENTITY_COORDS"
             && let [lo, hi, ..] = args
         {
@@ -83,9 +88,29 @@ impl Backend for GameNatives {
                 .map_err(|e| Failure::Refused(format!("{name} not called: {e}")))?;
         }
         let started = Instant::now();
-        let result = unsafe { natives::invoke(handler, args, ret) }.map_err(Failure::Fault);
+        let result = unsafe { natives::invoke(handler, args, ret) }.map_err(|e| {
+            Failure::Fault(match script::recover() {
+                Some(note) => format!("{e}; {note}"),
+                None => e,
+            })
+        });
         crate::perf::native(name, started.elapsed());
         result
+    }
+
+    fn entity_address(&self, lo: u64, hi: u64) -> Result<Option<u64>, Failure> {
+        if !tick::in_tick() {
+            return Err(Failure::Refused(
+                "entities resolve only inside the game's script tick".into(),
+            ));
+        }
+        jobs::entity_object(lo, hi)
+            .map(|object| Some(object).filter(|&o| o != 0))
+            .map_err(Failure::Refused)
+    }
+
+    fn game_base(&self) -> Option<u64> {
+        Some(BASE.load(Ordering::Relaxed) as u64).filter(|&base| base != 0)
     }
 }
 
@@ -153,6 +178,7 @@ pub fn start(info: &TitleInfo) -> Result<(), String> {
         return Err("VIctory handed an unexpected TitleInfo".into());
     }
     let (base, size) = (info.image_base as usize, info.image_size as usize);
+    BASE.store(base, Ordering::Relaxed);
     let build = pe_timestamp(base, size).unwrap_or(0);
     BUILD.store(build, Ordering::Relaxed);
     console::info(
@@ -177,10 +203,14 @@ pub fn start(info: &TitleInfo) -> Result<(), String> {
             .map(|()| "SET_ENTITY_COORDS on a ped waits for its update jobs: checked first".into()),
     );
     report("camera", camera::init(base, size, build));
+    let script = unsafe { script::init(base, size) };
     let hooked = report("tick", unsafe {
         tick::install(base, size, crate::host::tick)
     });
     TICK_HOOKED.store(hooked, Ordering::Relaxed);
+    if hooked {
+        report("script", script);
+    }
     let drawn = report(
         "present",
         unsafe { present::install(on_present) }.map(|()| "swap chain presents hooked".into()),

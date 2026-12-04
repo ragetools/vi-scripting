@@ -274,6 +274,13 @@ fn status() {
             snapshot.commands.len()
         ),
     );
+    console::info(
+        "status",
+        match crate::game::script::last() {
+            Some(id) => format!("natives run as game script {id}"),
+            None => "natives run as no game script".into(),
+        },
+    );
     if let Some(paths) = crate::paths::get() {
         console::info("status", format!("folder {}", paths.root.display()));
     }

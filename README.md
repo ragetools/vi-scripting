@@ -112,6 +112,7 @@ The essentials; [API.md](API.md) has every function and value.
 | `ImGui.Begin(name)`, `ImGui.Button(label)`, `ImGui.SliderFloat(...)`... | Dear ImGui windows; `ImGui.SetInteractive(true)` gives them the mouse and keyboard |
 | `vector3(x, y, z)`, `joaat(text)`, `NativeBuffer(size)`, `GetNativeInfo(name)` | Helpers |
 | `InvokeNative(hash or name, ...)` | A native by its 64-bit hash or name |
+| `Memory.ReadInt(address)`, `Memory.ReadBytes(address, n)`, `Memory.GetEntityAddress(entity)`... | Reads of the game's memory: `nil` where it is not readable, never a fault |
 | `Scripting.Wait`, `Scripting.CreateThread`, ... | The same functions under one table |
 
 The runtime raises `onResourceStarting`, `onResourceStart` and `onResourceStop` with the resource's name.
@@ -130,8 +131,13 @@ the runtime writes to `vi-scripting/types`.
 
 ### What keeps the game running
 
-- A native that faults is caught: the call becomes a Lua error, the engine lock it held is released, and the
-  console says where it faulted.
+- Natives run as one of the game's own scripts, the oldest still running (`status` names it): natives that read
+  the script calling them (its tags, itemsets, blips) find one. Natives that would change or end that script are
+  refused.
+- A native that faults is caught: the call becomes a Lua error, the native lock and the engine's global locks it
+  kept are released, and the console says where it faulted.
+- An assertion of the game that the game itself does not handle goes on into the game's own recovery, which
+  releases what it holds; the call is still a Lua error.
 - `SET_ENTITY_COORDS` on a ped waits for the ped's update jobs, and from where scripts run that wait can
   freeze the game: the runtime reads the jobs first and refuses the call for that tick when it would wait.
 - A native that holds the game's thread more than 4 ms is reported in the console (`perf` sums them up).
@@ -167,6 +173,8 @@ natives.json>` replaces it and runs the tests that check it.
 
 - The script tick is found by its code in game build 1794606036 (Xbox Series 1.0.2.1). On another build the
   console still opens, but scripts do not run.
-- Natives run on the game's script thread at the end of its script update, as no particular game script:
-  natives that need a script of their own may refuse or fault.
+- Natives run on the game's script thread at the end of its script update, as a game script that is not the
+  runtime's own: what they create, register or tag belongs to that script and goes when it ends.
+- A native that faults inside a lock the runtime does not know (one held through an object, or of another kind than
+  the native lock's) can still leave it taken and freeze the game.
 - Lua is the only scripting language for now; the resource system keeps languages apart so others can join.

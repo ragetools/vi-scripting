@@ -1,5 +1,6 @@
 //! The tick runs where the game's own scripts run: right after the script manager's update (game+0x3DEC110,
-//! build 1794606036), inside the frame task that holds the script lock and marks its worker as the script thread.
+//! build 1794606036), inside the frame task that holds the script lock and marks its worker as the script thread,
+//! as one of the game's scripts.
 
 use std::cell::Cell;
 use std::sync::OnceLock;
@@ -11,8 +12,8 @@ pub type TickFn = fn();
 
 type UpdateFn = unsafe extern "C-unwind" fn(usize, usize, usize, usize) -> usize;
 
-const UPDATE: usize = 0x3DEC110;
-const UPDATE_BYTES: &str = "41 57 41 56 56 57 53 48 81 EC A0 00 00 00 89 CB E8 ? ? ? ? E8 ? ? ? ? \
+pub(super) const UPDATE: usize = 0x3DEC110;
+pub(super) const UPDATE_BYTES: &str = "41 57 41 56 56 57 53 48 81 EC A0 00 00 00 89 CB E8 ? ? ? ? E8 ? ? ? ? \
                             80 3D ? ? ? ? 01 C6 05 ? ? ? ? 00 75 1F 48 8B 0D";
 const TASK_CALL: usize = 0x29ED091;
 const TASK_CALL_BYTES: &str = "8A 88 F6 06 00 00 E8 ? ? ? ?";
@@ -66,7 +67,7 @@ unsafe fn locate(base: usize, size: usize) -> Result<usize, String> {
     Ok(base + UPDATE)
 }
 
-unsafe fn matches(base: usize, size: usize, rva: usize, pattern: &str) -> bool {
+pub(super) unsafe fn matches(base: usize, size: usize, rva: usize, pattern: &str) -> bool {
     let tokens: Vec<&str> = pattern.split_whitespace().collect();
     if rva.checked_add(tokens.len()).is_none_or(|end| end > size) {
         return false;
@@ -103,7 +104,9 @@ fn tick() {
     }
     TICKS.fetch_add(1, Ordering::Relaxed);
     IN_TICK.set(true);
-    let _ = std::panic::catch_unwind(*on_tick);
+    super::script::run_as_game_script(|| {
+        let _ = std::panic::catch_unwind(*on_tick);
+    });
     IN_TICK.set(false);
     BUSY.store(false, Ordering::Release);
 }

@@ -6,6 +6,7 @@ pub mod game;
 pub mod host;
 pub mod keys;
 pub mod log;
+pub mod memory;
 pub mod natives;
 pub mod paths;
 pub mod perf;

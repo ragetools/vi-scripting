@@ -5,6 +5,7 @@
 mod api;
 pub mod convert;
 mod imgui;
+mod memory;
 mod natives;
 pub mod types;
 

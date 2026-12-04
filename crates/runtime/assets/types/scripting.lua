@@ -68,6 +68,11 @@ function NativeBuffer_methods:ReadBool(offset) end
 ---@return vector3
 function NativeBuffer_methods:ReadVector3(offset) end
 
+---The entity whose 16 bytes a native wrote at `offset`.
+---@param offset integer
+---@return Entity
+function NativeBuffer_methods:ReadEntity(offset) end
+
 ---@param offset integer
 ---@param value integer
 function NativeBuffer_methods:WriteInt(offset, value) end
@@ -79,6 +84,81 @@ function NativeBuffer_methods:WriteInt64(offset, value) end
 ---@param offset integer
 ---@param value number
 function NativeBuffer_methods:WriteFloat(offset, value) end
+
+---Reads of the game's memory: nil where it is not readable, never a fault. No writes.
+---@class MemoryApi
+Memory = {}
+
+---@alias Address integer|NativeBuffer
+
+---@param address Address
+---@return integer?
+function Memory.ReadInt(address) end
+
+---@param address Address
+---@return integer?
+function Memory.ReadUInt(address) end
+
+---@param address Address
+---@return integer?
+function Memory.ReadInt64(address) end
+
+---@param address Address
+---@return integer?
+function Memory.ReadPointer(address) end
+
+---@param address Address
+---@return number?
+function Memory.ReadFloat(address) end
+
+---@param address Address
+---@return integer?
+function Memory.ReadByte(address) end
+
+---@param address Address
+---@return boolean?
+function Memory.ReadBool(address) end
+
+---@param address Address
+---@return vector3?
+function Memory.ReadVector3(address) end
+
+---@param address Address
+---@return Entity?
+function Memory.ReadEntity(address) end
+
+---A script array: its count, the address of its first element and the size of one. Read it before any Wait.
+---@param address Address
+---@return integer? count
+---@return integer? first
+---@return integer? size
+function Memory.ReadScriptArray(address) end
+
+---Text up to its first zero byte, at most `max` bytes (256 by default), as far as it is readable.
+---@param address Address
+---@param max? integer
+---@return string?
+function Memory.ReadString(address, max) end
+
+---`n` bytes, 1 to 1 MiB, as a Lua string.
+---@param address Address
+---@param n integer
+---@return string?
+function Memory.ReadBytes(address, n) end
+
+---@param address Address
+---@param n? integer
+---@return boolean
+function Memory.IsReadable(address, n) end
+
+---The engine object behind an entity, or nil. Only inside the script tick.
+---@param entity Entity
+---@return integer?
+function Memory.GetEntityAddress(entity) end
+
+---Where the game's image is mapped.
+---@return integer?
+function Memory.GetGameBase() end
 
 ---Zeroed memory, 1 byte to 1 MiB, for natives that take a pointer.
 ---@param size integer

@@ -1,6 +1,8 @@
 //! The game's native handlers found in its image, bound to the native table by id, and calling them so a fault
-//! in a handler is caught: the call returns an error and the native lock the handler held is given back.
+//! in a handler is caught: the call returns an error, and the native lock and the engine's global locks the
+//! handler kept are given back.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::fmt;
@@ -8,7 +10,7 @@ use std::hash::Hash;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+use windows::Win32::System::Diagnostics::Debug::{EXCEPTION_POINTERS, ReadProcessMemory};
 use windows::Win32::System::Memory::{
     MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
 };
@@ -25,10 +27,16 @@ const NOP4: [u8; 4] = [0x0F, 0x1F, 0x40, 0x00];
 const RELEASE_CODE: [u8; 5] = [0x48, 0x8B, 0x01, 0xFF, 0x49];
 const PROLOGUE_SLACK: u32 = 8;
 const SCN_MEM_EXECUTE: u32 = 0x2000_0000;
+const SCN_MEM_WRITE: u32 = 0x8000_0000;
 const UNW_FLAG_CHAININFO: u8 = 4;
 const NO_THREAD_ID: u32 = u32::MAX;
 const MAX_RELEASES: u32 = 64;
 const SHOWN: usize = 6;
+const EXCEPTION_EXECUTE_HANDLER: i32 = 1;
+const EXCEPTION_CONTINUE_EXECUTION: i32 = -1;
+const REX_W: u8 = 0x48;
+const LEA: u8 = 0x8D;
+const RCX: u8 = 1;
 
 /// The script VM's native call context (build 1794606036).
 #[repr(C)]
@@ -65,11 +73,22 @@ std::arch::global_asm!(
     ".long 1",
     ".long vi_scripting_native_call_try@IMGREL",
     ".long vi_scripting_native_call_end@IMGREL",
-    ".long 1",
+    ".long {filter}@IMGREL",
     ".long vi_scripting_native_call_except@IMGREL",
     ".text",
     ".seh_endproc",
+    filter = sym native_filter,
 );
+
+/// The `__except` filter of a native call: past an assertion no frame of the game handles, the game's own
+/// recovery runs; anything else ends the call.
+unsafe extern "C" fn native_filter(pointers: *mut EXCEPTION_POINTERS, _frame: usize) -> i32 {
+    if unsafe { faults::skip_assertion(pointers) } {
+        EXCEPTION_CONTINUE_EXECUTION
+    } else {
+        EXCEPTION_EXECUTE_HANDLER
+    }
+}
 
 std::arch::global_asm!(
     ".text",
@@ -423,6 +442,62 @@ fn lock_taken(image: &Image, at: u32) -> Option<(u32, u32)> {
     Some((lock, acquire))
 }
 
+/// `lea rcx, [lock]`, or `lea r64, [lock]; mov rcx, r64`, then `call`: the lock and what is called (RVAs).
+fn lock_passed(image: &Image, at: u32) -> Option<(u32, u32)> {
+    let b = image.bytes(at, 15)?;
+    if b[0] & 0xFB != REX_W || b[1] != LEA || b[2] & 0xC7 != 0x05 {
+        return None;
+    }
+    let reg = (b[0] & 4) << 1 | (b[2] >> 3) & 7;
+    let lock = (at + 7).wrapping_add_signed(rel32(&b[3..])?);
+    let call = if reg == RCX {
+        7
+    } else if moves_into_rcx(&b[7..10], reg) {
+        10
+    } else {
+        return None;
+    };
+    (b[call] == 0xE8).then_some(())?;
+    let target = (at + call as u32 + 5).wrapping_add_signed(rel32(&b[call + 1..])?);
+    Some((lock, target))
+}
+
+/// `mov rcx, reg` in either encoding.
+fn moves_into_rcx(b: &[u8], reg: u8) -> bool {
+    let (low, high) = (reg & 7, reg >> 3);
+    (b[0] == REX_W | high << 2 && b[1] == 0x89 && b[2] == 0xC0 | low << 3 | RCX)
+        || (b[0] == REX_W | high && b[1] == 0x8B && b[2] == 0xC8 | low)
+}
+
+/// Where the code names a global lock it hands to `function`, sorted by RVA, with the lock: in writable data.
+fn lock_sites(image: &Image, sections: &[Section], function: u32) -> Vec<(u32, u32)> {
+    let writable = |rva: u32| {
+        sections.iter().any(|s| {
+            s.characteristics & (SCN_MEM_WRITE | SCN_MEM_EXECUTE) == SCN_MEM_WRITE
+                && (s.rva..s.rva.saturating_add(s.virtual_size)).contains(&rva)
+        })
+    };
+    let mut sites: Vec<(u32, u32)> = sections
+        .iter()
+        .filter(|s| s.characteristics & SCN_MEM_EXECUTE != 0)
+        .flat_map(|s| image.runs(s.rva, s.virtual_size))
+        .flat_map(|(rva, bytes)| {
+            bytes
+                .windows(3)
+                .enumerate()
+                .filter(|(_, w)| w[0] & 0xFB == REX_W && w[1] == LEA && w[2] & 0xC7 == 0x05)
+                .filter_map(move |(i, _)| {
+                    let at = rva + i as u32;
+                    lock_passed(image, at).map(|(lock, target)| (at, lock, target))
+                })
+        })
+        .filter(|&(_, lock, target)| target == function && writable(lock))
+        .map(|(at, lock, _)| (at, lock))
+        .collect();
+    sites.sort_unstable();
+    sites
+}
+
 fn handler_at(image: &Image, pdata: &[u8], check: u32) -> Option<Handler> {
     let after = check + 4;
     let b = image.bytes(after, 16)?;
@@ -526,7 +601,21 @@ fn lock_code(image: &Image, handlers: &[Handler]) -> Result<LockCode, String> {
     })
 }
 
-fn scan(image: &Image) -> Result<(Vec<Handler>, Result<LockCode, String>), String> {
+/// The global locks the game takes with the native lock's acquire, but the native lock (RVAs).
+fn engine_locks(image: &Image, sections: &[Section], code: &LockCode) -> Vec<u32> {
+    let mut locks: Vec<u32> = lock_sites(image, sections, code.acquire)
+        .into_iter()
+        .map(|(_, lock)| lock)
+        .filter(|&lock| lock != code.lock)
+        .collect();
+    locks.sort_unstable();
+    locks.dedup();
+    locks
+}
+
+type Scan = (Vec<Handler>, Result<LockCode, String>, Vec<u32>);
+
+fn scan(image: &Image) -> Result<Scan, String> {
     let headers = Headers::read(image)?;
     let (pdata_rva, pdata_size) = headers.exceptions;
     let pdata = image.bytes(pdata_rva, pdata_size as usize).unwrap_or(&[]);
@@ -549,7 +638,11 @@ fn scan(image: &Image) -> Result<(Vec<Handler>, Result<LockCode, String>), Strin
     handlers.sort_by_key(|h| h.start);
     handlers.dedup_by_key(|h| h.start);
     let lock = lock_code(image, &handlers);
-    Ok((handlers, lock))
+    let engine = lock
+        .as_ref()
+        .map(|code| engine_locks(image, &headers.sections, code))
+        .unwrap_or_default();
+    Ok((handlers, lock, engine))
 }
 
 #[derive(Debug)]
@@ -562,6 +655,8 @@ pub struct Report {
     /// Table natives no handler of this image answers to.
     pub unbound: Vec<String>,
     pub lock: Result<LockCode, String>,
+    /// The other global locks taken with the same acquire (RVAs), given back too after a fault.
+    pub engine_locks: Vec<u32>,
 }
 
 impl fmt::Display for Report {
@@ -586,8 +681,10 @@ impl fmt::Display for Report {
         match &self.lock {
             Ok(l) => write!(
                 f,
-                "; native lock game+{:#x} (taken by {} handlers)",
-                l.lock, l.takers
+                "; native lock game+{:#x} (taken by {} handlers), {} other engine locks",
+                l.lock,
+                l.takers,
+                self.engine_locks.len()
             ),
             Err(e) => write!(f, "; native lock not found: {e}"),
         }
@@ -604,13 +701,13 @@ impl Natives {
         let image = unsafe { Image::mapped(base, size) };
         let natives = Self::from_image(&image, base, db)?;
         if let Ok(code) = &natives.report.lock {
-            let _ = GAME_LOCK.set(NativeLock::at(base, code));
+            let _ = GAME_LOCK.set(NativeLock::at(base, code, &natives.report.engine_locks));
         }
         Ok(natives)
     }
 
     pub fn from_image(image: &Image, base: usize, db: &Db) -> Result<Self, String> {
-        let (found, lock) = scan(image)?;
+        let (found, lock, engine_locks) = scan(image)?;
         if found.is_empty() {
             return Err("no native handler in the game image".into());
         }
@@ -622,6 +719,7 @@ impl Natives {
             moved: Vec::new(),
             unbound: Vec::new(),
             lock,
+            engine_locks,
         };
         for native in db.iter() {
             match starts.get(&native.id) {
@@ -664,9 +762,15 @@ struct NativeLock {
     depth: usize,
     tls_site: usize,
     owner: usize,
+    engine: Vec<usize>,
 }
 
 static GAME_LOCK: OnceLock<NativeLock> = OnceLock::new();
+
+thread_local! {
+    /// The engine locks this thread held when it first called a native in the tick, and that tick.
+    static BASELINE: RefCell<(u64, Vec<(usize, u32)>)> = const { RefCell::new((u64::MAX, Vec::new())) };
+}
 
 fn read<T: Copy + Default>(address: usize) -> Option<T> {
     let mut out = T::default();
@@ -691,25 +795,35 @@ fn teb_tls_array() -> usize {
     array
 }
 
+/// This thread's block of the title's TLS, where the game keeps its lock id and its current script.
+pub fn title_tls_block() -> Result<usize, String> {
+    let lock = GAME_LOCK.get().ok_or("no native lock known")?;
+    read::<usize>(lock.title_tls_array()?).ok_or_else(|| "no title TLS block".into())
+}
+
 impl NativeLock {
-    fn at(base: usize, code: &LockCode) -> Self {
+    fn at(base: usize, code: &LockCode, engine: &[u32]) -> Self {
         Self {
             lock: base + code.lock as usize,
             release: base + code.release as usize,
             depth: usize::from(code.depth),
             tls_site: base + code.tls_site as usize,
             owner: code.owner as usize,
+            engine: engine.iter().map(|&rva| base + rva as usize).collect(),
         }
     }
 
-    fn held(&self) -> Held {
-        let word = unsafe { (*(self.lock as *const AtomicU64)).load(Ordering::Acquire) };
-        let depth =
-            unsafe { (*((self.lock + self.depth) as *const AtomicU32)).load(Ordering::Acquire) };
+    fn held_at(&self, lock: usize) -> Held {
+        let word = unsafe { (*(lock as *const AtomicU64)).load(Ordering::Acquire) };
+        let depth = unsafe { (*((lock + self.depth) as *const AtomicU32)).load(Ordering::Acquire) };
         Held {
             owner: (word >> 32) as u32,
             depth,
         }
+    }
+
+    fn held(&self) -> Held {
+        self.held_at(self.lock)
     }
 
     /// The title's TLS array as the acquire reaches it: `gs:[58h]`, or VIctory's thunk that adds an offset.
@@ -736,8 +850,8 @@ impl NativeLock {
         read::<u32>(block + self.owner).ok_or_else(|| "this thread's lock id is unreadable".into())
     }
 
-    /// Releases through the game's own release what this thread holds beyond `before`; the count.
-    fn give_back(&self, me: u32, before: Held) -> u32 {
+    /// Releases through the game's own release what this thread holds of `lock` beyond `before`; the count.
+    fn give_back_at(&self, lock: usize, me: u32, before: Held) -> u32 {
         if me == NO_THREAD_ID {
             return 0;
         }
@@ -745,18 +859,82 @@ impl NativeLock {
             unsafe { std::mem::transmute::<usize, unsafe extern "C" fn(usize)>(self.release) };
         let mut released = 0;
         while released < MAX_RELEASES {
-            let now = self.held();
+            let now = self.held_at(lock);
             if now.owner != me || (before.owner == me && now.depth <= before.depth) {
                 break;
             }
-            unsafe { release(self.lock) };
+            unsafe { release(lock) };
             released += 1;
         }
         released
     }
+
+    fn give_back(&self, me: u32, before: Held) -> u32 {
+        self.give_back_at(self.lock, me, before)
+    }
+
+    /// The engine locks `me` holds, with their depth.
+    fn owned(&self, me: u32) -> Vec<(usize, u32)> {
+        if me == NO_THREAD_ID {
+            return Vec::new();
+        }
+        self.engine
+            .iter()
+            .filter_map(|&lock| {
+                let held = self.held_at(lock);
+                (held.owner == me).then_some((lock, held.depth))
+            })
+            .collect()
+    }
+
+    /// Releases the engine locks `me` holds beyond `baseline`; how many locks it gave back.
+    fn give_back_engine(&self, me: u32, baseline: &[(usize, u32)]) -> usize {
+        self.engine
+            .iter()
+            .filter(|&&lock| {
+                let before = baseline.iter().find(|(held, _)| *held == lock).map_or(
+                    Held {
+                        owner: NO_THREAD_ID,
+                        depth: 0,
+                    },
+                    |&(_, depth)| Held { owner: me, depth },
+                );
+                self.give_back_at(lock, me, before) > 0
+            })
+            .count()
+    }
 }
 
-/// An error when the handler faulted: the fault is caught and the native lock it kept is given back.
+/// Before a native call: the engine locks this thread holds, read once a tick.
+fn mark_engine_locks(lock: &NativeLock, tick: u64) {
+    if BASELINE.with_borrow(|(at, _)| *at == tick) {
+        return;
+    }
+    let held = lock
+        .thread_id()
+        .map(|me| lock.owned(me))
+        .unwrap_or_default();
+    BASELINE.set((tick, held));
+}
+
+/// After a fault: the native lock and the engine locks this thread took in the call, given back.
+fn give_back_all(lock: &NativeLock, before: Held) -> String {
+    let me = match lock.thread_id() {
+        Ok(me) => me,
+        Err(e) => return format!("native lock not given back: {e}"),
+    };
+    let native = lock.give_back(me, before);
+    let engine = BASELINE.with_borrow(|(_, baseline)| lock.give_back_engine(me, baseline));
+    BASELINE.with_borrow_mut(|(_, baseline)| *baseline = lock.owned(me));
+    match engine {
+        0 => format!("{native} native lock release(s)"),
+        n => format!("{native} native lock release(s), {n} engine lock(s) given back"),
+    }
+}
+
+/// An error when the handler faulted: the fault is caught and the locks it kept are given back. An assertion of
+/// the game that no frame of the game handles is not a fault: the call goes on into the game's own recovery, then
+/// returns an error.
 ///
 /// # Safety
 /// `handler` is a native handler of the game; called on a thread where the game runs natives.
@@ -781,20 +959,27 @@ pub unsafe fn invoke(handler: usize, args: &[u64], ret: &mut [u64]) -> Result<()
         ret_count: RET_CELLS as u32,
     };
     let lock = GAME_LOCK.get();
+    if let Some(lock) = lock {
+        mark_engine_locks(lock, super::tick::count());
+    }
     let before = lock.map(NativeLock::held);
     faults::begin();
     let code = unsafe { vi_scripting_native_call(handler, &mut context) };
     let fault = faults::end();
-    if code == 0 {
+    let skipped = faults::skipped();
+    if code == 0 && skipped == 0 {
         ret.copy_from_slice(&ret_cells[..ret.len()]);
         return Ok(());
     }
     ret.fill(0);
+    if code == 0 {
+        let at = fault.map_or_else(|| "in the game".into(), |f| faults::location(f.address));
+        return Err(format!(
+            "assertion of the game at {at}, gone on past into the game's own recovery: the native returned, its              result dropped"
+        ));
+    }
     let lock_note = match lock.zip(before) {
-        Some((lock, before)) => match lock.thread_id() {
-            Ok(me) => format!("{} native lock release(s)", lock.give_back(me, before)),
-            Err(e) => format!("native lock not given back: {e}"),
-        },
+        Some((lock, before)) => give_back_all(lock, before),
         None => "no native lock known".into(),
     };
     let what = match fault {
@@ -808,6 +993,13 @@ pub unsafe fn invoke(handler: usize, args: &[u64], ret: &mut [u64]) -> Result<()
 mod tests {
     use super::*;
     use crate::natives::db;
+    use windows::Win32::System::Diagnostics::Debug::{
+        IMAGE_RUNTIME_FUNCTION_ENTRY, IMAGE_RUNTIME_FUNCTION_ENTRY_0, RtlAddFunctionTable,
+        RtlDeleteFunctionTable,
+    };
+    use windows::Win32::System::Memory::{
+        MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree,
+    };
 
     const PREFERRED_BASE: usize = 0x1_4000_0000;
 
@@ -824,6 +1016,11 @@ mod tests {
         assert!((6_700..=6_900).contains(&report.handlers), "{report}");
         assert!(report.bound >= 6_790, "{report}");
         assert!(report.moved.is_empty(), "{report}");
+        assert!((700..=800).contains(&report.engine_locks.len()), "{report}");
+        for lock in [0x9DF_78B0, 0x98C_1878] {
+            assert!(report.engine_locks.contains(&lock), "game+{lock:#x}");
+        }
+        assert!(!report.engine_locks.contains(&0xAAD_44E0));
         let lock = report.lock.as_ref().unwrap();
         assert_eq!(
             (
@@ -898,8 +1095,12 @@ mod tests {
         (result, locals.iter().sum())
     }
 
+    /// Faults are told apart by the thread that calls: one native call at a time, as on the game's script thread.
+    static ONE_CALL_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn invoke_catches_faults_and_says_where() {
+        let _one = ONE_CALL_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         super::faults::install(0, 0);
         for handler in [
             faulting as *const () as usize,
@@ -962,6 +1163,54 @@ mod tests {
         assert_eq!(unsafe { guarded(doubles as *const () as usize, 1) }, Ok(3));
     }
 
+    fn image_of(code: &[u8]) -> Image<'_> {
+        Image {
+            segments: vec![Segment {
+                rva: 0x1000,
+                bytes: code,
+            }],
+        }
+    }
+
+    #[test]
+    fn reads_the_lock_a_call_is_handed() {
+        let call = |at: u32| -> [u8; 5] {
+            let mut b = [0xE8, 0, 0, 0, 0];
+            b[1..].copy_from_slice(&(0x2000i32 - (0x1000 + at as i32 + 5)).to_le_bytes());
+            b
+        };
+        let lea = |rex: u8, modrm: u8| [rex, 0x8D, modrm, 0x10, 0, 0, 0];
+        type Case<'a> = (&'a [u8], &'a [u8], u32, Option<(u32, u32)>);
+        let cases: [Case; 6] = [
+            (&lea(0x48, 0x0D), &[], 7, Some((0x1017, 0x2000))),
+            (
+                &lea(0x48, 0x3D),
+                &[0x48, 0x89, 0xF9],
+                10,
+                Some((0x1017, 0x2000)),
+            ),
+            (
+                &lea(0x4C, 0x05),
+                &[0x4C, 0x89, 0xC1],
+                10,
+                Some((0x1017, 0x2000)),
+            ),
+            (
+                &lea(0x48, 0x05),
+                &[0x48, 0x8B, 0xC8],
+                10,
+                Some((0x1017, 0x2000)),
+            ),
+            (&lea(0x48, 0x3D), &[0x48, 0x89, 0xFA], 10, None),
+            (&lea(0x48, 0x0C), &[], 7, None),
+        ];
+        for (i, (lea, mov, at, want)) in cases.into_iter().enumerate() {
+            let mut code = [lea, mov, &call(at)[..]].concat();
+            code.resize(16, 0xCC);
+            assert_eq!(lock_passed(&image_of(&code), 0x1000), want, "case {i}");
+        }
+    }
+
     #[repr(C)]
     struct FakeLock {
         word: u64,
@@ -991,6 +1240,7 @@ mod tests {
             depth: 0x10,
             tls_site: 0,
             owner: 0,
+            engine: Vec::new(),
         };
         assert_eq!(
             site.give_back(
@@ -1008,5 +1258,122 @@ mod tests {
         assert_eq!(site.held().owner, NO_THREAD_ID);
         assert_eq!(site.give_back(me, Held { owner: 7, depth: 0 }), 0);
         assert_eq!(fake.spare, 0);
+    }
+
+    #[test]
+    fn gives_back_the_engine_locks_taken_since_the_tick_began() {
+        let me = 0x42u32;
+        let mut locks = [
+            FakeLock {
+                word: u64::from(me) << 32 | 1,
+                spare: 0,
+                depth: 2,
+            },
+            FakeLock {
+                word: u64::from(me) << 32 | 1,
+                spare: 0,
+                depth: 1,
+            },
+            FakeLock {
+                word: 7u64 << 32 | 1,
+                spare: 0,
+                depth: 1,
+            },
+            FakeLock {
+                word: 0xFFFF_FFFF_0000_0000,
+                spare: 0,
+                depth: 0,
+            },
+        ];
+        let addresses: Vec<usize> = locks
+            .iter_mut()
+            .map(|l| l as *mut FakeLock as usize)
+            .collect();
+        let site = NativeLock {
+            lock: 0,
+            release: fake_release as *const () as usize,
+            depth: 0x10,
+            tls_site: 0,
+            owner: 0,
+            engine: addresses.clone(),
+        };
+        assert_eq!(site.owned(me), vec![(addresses[0], 2), (addresses[1], 1)]);
+        assert_eq!(site.give_back_engine(me, &[(addresses[0], 1)]), 2);
+        assert_eq!(site.owned(me), vec![(addresses[0], 1)]);
+        assert_eq!(locks[1].word >> 32, 0xFFFF_FFFF);
+        assert_eq!((locks[2].word >> 32, locks[2].depth), (7, 1));
+        assert_eq!(site.give_back_engine(me, &[(addresses[0], 1)]), 0);
+        assert_eq!(site.owned(NO_THREAD_ID), vec![]);
+    }
+
+    struct Code {
+        page: usize,
+        table: Box<[IMAGE_RUNTIME_FUNCTION_ENTRY; 2]>,
+    }
+
+    impl Drop for Code {
+        fn drop(&mut self) {
+            unsafe {
+                RtlDeleteFunctionTable(self.table.as_ptr());
+                let _ = VirtualFree(self.page as *mut c_void, 0, MEM_RELEASE);
+            }
+        }
+    }
+
+    /// Two functions that store 42 in `cell` after an `int3`: in the flow at +0, before padding at +0x40.
+    fn asserting(cell: &mut u64) -> Code {
+        let page = unsafe {
+            VirtualAlloc(
+                None,
+                0x1000,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_EXECUTE_READWRITE,
+            )
+        } as usize;
+        assert_ne!(page, 0);
+        let mut store = vec![0x48, 0xB8];
+        store.extend_from_slice(&(cell as *mut u64 as u64).to_le_bytes());
+        store.extend_from_slice(&[0x90; 6]);
+        let flow = [&store[..], &[0xCC, 0x48, 0xC7, 0x00, 0x2A, 0, 0, 0, 0xC3]].concat();
+        let padding = [
+            &store[..],
+            &[0xCC, 0xCC, 0x48, 0xC7, 0x00, 0x2A, 0, 0, 0, 0xC3],
+        ]
+        .concat();
+        let unwind_info = [1u8, 0, 0, 0];
+        unsafe {
+            for (at, bytes) in [
+                (0, &flow[..]),
+                (0x40, &padding[..]),
+                (0x80, &unwind_info[..]),
+            ] {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), (page + at) as *mut u8, bytes.len());
+            }
+        }
+        let entry = |begin: u32| IMAGE_RUNTIME_FUNCTION_ENTRY {
+            BeginAddress: begin,
+            EndAddress: begin + 0x20,
+            Anonymous: IMAGE_RUNTIME_FUNCTION_ENTRY_0 {
+                UnwindInfoAddress: 0x80,
+            },
+        };
+        let table = Box::new([entry(0), entry(0x40)]);
+        assert!(unsafe { RtlAddFunctionTable(&table[..], page as u64) });
+        Code { page, table }
+    }
+
+    #[test]
+    fn goes_on_past_an_assertion_into_the_recovery() {
+        let _one = ONE_CALL_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cell = 0u64;
+        let code = asserting(&mut cell);
+        let mut ret = [7u64; 2];
+        let error = unsafe { invoke(code.page, &[], &mut ret) }.unwrap_err();
+        assert!(error.contains("assertion of the game"), "{error}");
+        assert_eq!((std::hint::black_box(cell), ret), (42, [0, 0]));
+        cell = 0;
+        let error = unsafe { invoke(code.page + 0x40, &[], &mut ret) }.unwrap_err();
+        assert!(error.contains("0x80000003"), "{error}");
+        assert_eq!(std::hint::black_box(cell), 0);
     }
 }

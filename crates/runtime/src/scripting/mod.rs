@@ -462,8 +462,12 @@ pub(crate) mod tests {
         }
     }
 
-    /// A stand-in game: PLAYER_PED_ID is entity 0x10:0x20, GET_ENTITY_COORDS (1.5, -2, 3), GET_CLOCK_HOURS 7,
-    /// and any native whose first argument is 0xDEAD faults.
+    /// A script array of the player and 0x11:0x21, laid out as the game lays out its script arrays.
+    static NEARBY: [u64; 9] = [0, 2 | (0x20 << 32), 16, 0, 0, 0x10, 0x20, 0x11, 0x21];
+
+    /// A stand-in game: PLAYER_PED_ID is entity 0x10:0x20, whose object holds its coords, GET_ENTITY_COORDS
+    /// (1.5, -2, 3), GET_CLOCK_HOURS 7, GET_CLOSEST_PED finds the player, GET_PED_NEARBY_PEDS gives `NEARBY`, and
+    /// any native whose first argument is 0xDEAD faults.
     #[derive(Default)]
     pub(crate) struct Fake {
         pub(crate) calls: Mutex<Vec<(&'static str, Vec<u64>)>>,
@@ -490,10 +494,26 @@ pub(crate) mod tests {
                 }
                 "GET_ENTITY_COORDS" => ret[..2].copy_from_slice(&vec3_cells([1.5, -2.0, 3.0])),
                 "GET_CLOCK_HOURS" => ret[0] = 7,
+                "GET_CLOSEST_PED" => {
+                    unsafe { (args[5] as *mut [u64; 2]).write([0x10, 0x20]) };
+                    ret[0] = 1;
+                }
+                "GET_PED_NEARBY_PEDS" => unsafe {
+                    (args[2] as *mut u64).write(NEARBY.as_ptr() as u64)
+                },
                 "GET_GAME_TIMER" => ret[0] = self.timer.fetch_add(100, Ordering::Relaxed),
                 _ => {}
             }
             Ok(())
+        }
+
+        fn entity_address(&self, lo: u64, hi: u64) -> Result<Option<u64>, Failure> {
+            static PED: [f32; 3] = [1.5, -2.0, 3.0];
+            Ok(((lo, hi) == (0x10, 0x20)).then_some(PED.as_ptr() as u64))
+        }
+
+        fn game_base(&self) -> Option<u64> {
+            Some(0x1_4000_0000)
         }
     }
 
@@ -600,6 +620,65 @@ pub(crate) mod tests {
             "{out}"
         );
         assert!(h.fake.calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn memory_reads_return_nil_where_nothing_is_readable() {
+        let mut h = one(
+            "memory",
+            "local at = Memory.GetEntityAddress(PlayerPedId())\n\
+             local v = Memory.ReadVector3(at)\n\
+             print(v.x, v.y, v.z, Memory.ReadFloat(at + 4), Memory.IsReadable(at, 12))\n\
+             print(Memory.ReadInt(0), Memory.ReadInt64(8), Memory.ReadString(16), Memory.IsReadable(0))\n\
+             local b = NativeBuffer(16)\n\
+             b:WriteInt(0, -2)\n\
+             b:WriteInt(4, 0x6948)\n\
+             print(Memory.ReadInt(b), Memory.ReadUInt(b.address), Memory.ReadString(b.address + 4))\n\
+             print(#Memory.ReadBytes(b, 16), Memory.ReadByte(b.address + 1), Memory.ReadBool(b.address + 8))\n\
+             print(Memory.GetGameBase(), pcall(Memory.GetEntityAddress, 0))\n\
+             print(pcall(Memory.ReadBytes, b, 0))\n\
+             print(pcall(Memory.ReadInt, 'text'))",
+        );
+        h.scripting.start("test").unwrap();
+        let out = h.take().join("\n");
+        for want in [
+            "1.5    -2.0    3.0    -2.0    true",
+            "nil    nil    nil    false",
+            "-2    4294967294    Hi",
+            "16    255    false",
+            "5368709120    false    runtime error: expected an entity",
+            "false    runtime error: a read takes 1 to 1048576 bytes",
+            "false    runtime error: expected an address, got string",
+        ] {
+            assert!(out.contains(want), "{out}");
+        }
+    }
+
+    #[test]
+    fn entities_come_back_from_what_natives_write() {
+        let mut h = one(
+            "written",
+            "local found, buf = GetClosestPed(vector3(0, 0, 0), 15.0, false, true, nil, false, true, false, false)\n\
+             local ped = buf:ReadEntity(0)\n\
+             print(found, ped == PlayerPedId(), GetPedHeight(ped))\n\
+             local n, at, size = Memory.ReadScriptArray(GetPedNearbyPeds(ped, nil, 0):ReadInt64(0))\n\
+             print(n, size, Memory.ReadEntity(at) == ped, tostring(Memory.ReadEntity(at + size)))\n\
+             print(Memory.ReadScriptArray(0), Memory.ReadEntity(0), pcall(buf.ReadEntity, buf, 4090))",
+        );
+        h.scripting.start("test").unwrap();
+        let out = h.take().join("\n");
+        for want in [
+            "true    true    0.0",
+            "2    16    true    Entity(0x11:0x21)",
+            "nil    nil    false",
+        ] {
+            assert!(out.contains(want), "{out}");
+        }
+        let calls = h.fake.calls.lock().unwrap().clone();
+        assert!(
+            calls.contains(&("_GET_PED_HEIGHT", vec![0x10, 0x20])),
+            "{calls:?}"
+        );
     }
 
     #[test]

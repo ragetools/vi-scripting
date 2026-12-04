@@ -412,6 +412,16 @@ pub enum Failure {
 pub trait Backend: Send + Sync {
     fn bound(&self, id: u64) -> bool;
     fn invoke(&self, id: u64, args: &[u64], ret: &mut [u64]) -> Result<(), Failure>;
+
+    /// The engine object behind an entity, or `None` when it has none.
+    fn entity_address(&self, _lo: u64, _hi: u64) -> Result<Option<u64>, Failure> {
+        Err(Failure::Refused("the game is not available".into()))
+    }
+
+    /// Where the game's image is mapped.
+    fn game_base(&self) -> Option<u64> {
+        None
+    }
 }
 
 pub struct Unbound;

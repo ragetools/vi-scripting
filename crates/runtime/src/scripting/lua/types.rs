@@ -268,6 +268,10 @@ impl UserData for Buffer {
             let [x, y, z] = b.read::<[f32; 3]>(at)?;
             Ok(Vector3::new(f64::from(x), f64::from(y), f64::from(z)))
         });
+        methods.add_method("ReadEntity", |lua, b, at: i64| {
+            let [lo, hi] = b.read::<[u64; 2]>(at)?;
+            entity(lua, lo, hi)
+        });
         methods.add_method("WriteInt", |_, b, (at, v): (i64, i64)| {
             b.write(at, v as i32)
         });

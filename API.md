@@ -118,6 +118,7 @@ are its two halves. `nil` passes the null entity.
 | --- | --- |
 | `buf.size`, `buf.address` | Its size in bytes and its address |
 | `buf:ReadInt(offset)`, `ReadUInt`, `ReadInt64`, `ReadFloat`, `ReadBool`, `ReadVector3` | Read at a byte offset |
+| `buf:ReadEntity(offset)` | The entity whose 16 bytes a native wrote at a byte offset: `GET_CLOSEST_PED` writes a ped into its `Any*` |
 | `buf:WriteInt(offset, v)`, `WriteInt64`, `WriteFloat` | Write at a byte offset |
 
 Reads and writes outside the buffer are Lua errors.
@@ -310,10 +311,60 @@ ImGui.WindowFlags.AlwaysAutoResize`. The tables are `WindowFlags`, `InputTextFla
 `SliderFlags`, `ColorEditFlags`, `HoveredFlags`, `FocusedFlags`, `PopupFlags`, `Cond`, `Col`, `StyleVar`, `Dir` and
 `MouseButton`. A flag a function does not take is an error.
 
+## Memory
+
+`Memory` reads the game's memory. A read checks every page it touches first: where anything is not readable it
+returns `nil`, it never faults, and it takes no lock of the game. There are no writes.
+
+| | |
+| --- | --- |
+| `Memory.ReadInt(address)`, `ReadUInt`, `ReadInt64` | 32-bit signed, 32-bit unsigned and 64-bit integers |
+| `Memory.ReadPointer(address)` | 64 bits, as an address to read from next |
+| `Memory.ReadFloat(address)`, `ReadByte`, `ReadBool` | A 32-bit float, a byte, a byte that is not 0 |
+| `Memory.ReadVector3(address)` | Three 32-bit floats as a `vector3` |
+| `Memory.ReadEntity(address)` | 16 bytes as an entity |
+| `Memory.ReadScriptArray(address)` | The count of a script array, the address of its first element and the size of one; `nil` where there is none |
+| `Memory.ReadString(address, max)` | Text up to its first zero byte, at most `max` bytes (256 by default), as far as it is readable |
+| `Memory.ReadBytes(address, n)` | `n` bytes (1 to 1 MiB) as a Lua string: `string.byte`, `string.unpack` |
+| `Memory.IsReadable(address, n)` | Whether `n` bytes (1 by default) can be read |
+| `Memory.GetEntityAddress(entity)` | The engine object behind an entity, found with the game's own resolver; `nil` when there is none. Only inside the script tick |
+| `Memory.GetGameBase()` | Where the game's image is mapped: `GetGameBase() + rva` is an address of a disassembler that loads the game at its RVAs |
+
+An address is an integer or a `NativeBuffer`. What a native returns as a pointer can be read the same way.
+
+```lua
+-- An entity keeps its position at +0x70: three floats within a 32 m sector, then the sector's x and y.
+local ped = PlayerPedId()
+local x, y, z, sx, sy = string.unpack('<fffi2i2', Memory.ReadBytes(Memory.GetEntityAddress(ped) + 0x70, 16))
+print(x + sx * 32, y + sy * 32, z, GetEntityCoords(ped, true))
+```
+
+**Script arrays.** Natives that hand the game's scripts an array (`GET_PED_NEARBY_PEDS` writes one into its `Any*`,
+`_GET_EQUIPPED_ITEM_KIT_DATA_FOR_PED` returns one) give the address of an object of the scripts' own memory, which the
+game reclaims since none of its scripts holds it: after `Wait`, the next array a native makes takes its place. Read
+it in the tick of the call.
+
+```lua
+local out = GetPedNearbyPeds(PlayerPedId(), nil, 0)
+local count, first, size = Memory.ReadScriptArray(out:ReadInt64(0))
+local peds = {}
+for i = 0, (count or 0) - 1 do
+    peds[#peds + 1] = Memory.ReadEntity(first + i * size)
+end
+for _, ped in ipairs(peds) do
+    print(ped, GetPedHeight(ped))
+end
+```
+
 ## What keeps the game running
 
-- A native that faults is caught: the call becomes a Lua error, the engine lock it held is released, and the console
-  says where it faulted.
+- Natives run as one of the game's own scripts, the oldest still running (`status` names it): natives that read the
+  script calling them (its tags, itemsets, blips) find one. Natives that would change or end that script
+  (`SET_THIS_SCRIPT_CAN_BE_PAUSED`, `TERMINATE_THREAD` on its id...) are refused.
+- A native that faults is caught: the call becomes a Lua error, the native lock and the engine's global locks it kept
+  are released, and the console says where it faulted.
+- An assertion of the game that the game itself does not handle goes on into the game's own recovery, so the locks it
+  holds are released the way the game releases them; the call is still a Lua error.
 - A native that would wait on a ped's update jobs from where scripts run (`SET_ENTITY_COORDS` on a ped) is refused for
   that tick: the next tick tries again.
 - A script that runs for more than a second without `Wait` is stopped with an error.

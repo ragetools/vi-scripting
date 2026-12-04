@@ -457,6 +457,8 @@ pub fn install(lua: &Lua, shared: &Arc<Shared>) -> mlua::Result<()> {
     meta.set("__index", lookup)?;
     g.set_metatable(Some(meta));
 
+    super::memory::install(lua, shared)?;
+
     let wrap: Function = lua.load(PRELUDE).set_name("=prelude").call(())?;
     lua.set_named_registry_value(WRAP, wrap.clone())?;
     super::imgui::install(lua, shared, &wrap)
