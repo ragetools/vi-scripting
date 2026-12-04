@@ -253,6 +253,11 @@ pub fn current() -> Option<u32> {
     (ENTERED.load(Ordering::Relaxed) != 0).then(|| ID.load(Ordering::Relaxed))
 }
 
+/// The context of the game script natives run as now, inside the tick: the one the title TLS points at.
+pub fn context() -> Option<usize> {
+    Some(ENTERED.load(Ordering::Relaxed)).filter(|&ctx| ctx != 0)
+}
+
 /// The game script natives ran as last.
 pub fn last() -> Option<u32> {
     Some(ID.load(Ordering::Relaxed)).filter(|&id| id != 0)

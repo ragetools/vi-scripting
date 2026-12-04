@@ -7,11 +7,12 @@ pub mod natives;
 pub mod present;
 pub mod script;
 pub mod tick;
+pub mod vm;
 
 use std::ffi::c_void;
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::time::Instant;
 
@@ -23,7 +24,7 @@ use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows::Win32::System::Threading::GetCurrentProcess;
 
 use crate::console;
-use crate::natives::{Backend, Failure, db};
+use crate::natives::{Backend, Failure, ScriptVm, db};
 
 /// VIctory's `TitleInfo` (`VICTORY_LOAD_DLLS`, version 1).
 #[repr(C)]
@@ -88,12 +89,13 @@ impl Backend for GameNatives {
                 .map_err(|e| Failure::Refused(format!("{name} not called: {e}")))?;
         }
         let started = Instant::now();
-        let result = unsafe { natives::invoke(handler, args, ret) }.map_err(|e| {
-            Failure::Fault(match script::recover() {
-                Some(note) => format!("{e}; {note}"),
-                None => e,
-            })
-        });
+        let result =
+            vm::with_frame(|| unsafe { natives::invoke(handler, args, ret) }).map_err(|e| {
+                Failure::Fault(match script::recover() {
+                    Some(note) => format!("{e}; {note}"),
+                    None => e,
+                })
+            });
         crate::perf::native(name, started.elapsed());
         result
     }
@@ -111,6 +113,11 @@ impl Backend for GameNatives {
 
     fn game_base(&self) -> Option<u64> {
         Some(BASE.load(Ordering::Relaxed) as u64).filter(|&base| base != 0)
+    }
+
+    fn vm(&self) -> Option<Arc<dyn ScriptVm>> {
+        static VM: OnceLock<Arc<dyn ScriptVm>> = OnceLock::new();
+        vm::GameVm::available().then(|| VM.get_or_init(|| Arc::new(vm::GameVm)).clone())
     }
 }
 
@@ -203,6 +210,7 @@ pub fn start(info: &TitleInfo) -> Result<(), String> {
             .map(|()| "SET_ENTITY_COORDS on a ped waits for its update jobs: checked first".into()),
     );
     report("camera", camera::init(base, size, build));
+    report("vm", unsafe { vm::init(base, size, build) });
     let script = unsafe { script::init(base, size) };
     let hooked = report("tick", unsafe {
         tick::install(base, size, crate::host::tick)

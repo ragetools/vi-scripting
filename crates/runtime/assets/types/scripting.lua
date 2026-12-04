@@ -160,6 +160,68 @@ function Memory.GetEntityAddress(entity) end
 ---@return integer?
 function Memory.GetGameBase() end
 
+---An object of the game's scripts a script holds: a task an asynchronous native returned, or an array. The game's
+---collector keeps it, and moves it as it likes, until `Release` or until the script drops it.
+---@class ScriptObject
+---@field address integer? Where the object is now; nil once released
+---@field cell integer? The cell that holds it: natives that take a pointer get this `ref`
+local ScriptObject = {}
+
+---Whether the task is done: completed, canceled or faulted.
+---@return boolean
+function ScriptObject:IsCompleted() end
+
+---@return 'running'|'completed'|'canceled'|'faulted'
+function ScriptObject:Status() end
+
+---Wait a tick at a time until the task is done, at most `timeout` milliseconds; its status then.
+---@param timeout? integer
+---@return 'running'|'completed'|'canceled'|'faulted'
+function ScriptObject:Await(timeout) end
+
+---The task's result, copied, once it completed; nil before.
+---@return NativeBuffer?
+function ScriptObject:Result() end
+
+---The task's result as 64-bit integers, as natives take it, once it completed.
+---@return integer ...
+function ScriptObject:Cells() end
+
+---The array's count, the address of its first element and the size of one.
+---@return integer? count
+---@return integer? first
+---@return integer? size
+function ScriptObject:Read() end
+
+---Let the game's collector have it now.
+function ScriptObject:Release() end
+
+---@class ScriptApi
+Script = {}
+
+---The handle natives take for a type of the game script natives run as, by its full name or its 64-bit hash
+---(`'0x46D5B7AE6999B6B4'`); nil when it has none.
+---@param name string
+---@return integer?
+function Script.TypeHandle(name) end
+
+---The handle of ``System.Threading.Tasks.Task`1<result>``, or of `System.Threading.Tasks.Task` without `result`:
+---the last argument of `_REQUEST_OUTFIT_*` and of the `*_ASYNC` natives.
+---@param result? string
+---@return integer
+function Script.TaskType(result) end
+
+---An empty array of the element type (a name or a handle), for natives that fill one through a pointer.
+---@param element string|integer
+---@param capacity? integer
+---@return ScriptObject
+function Script.NewArray(element, capacity) end
+
+---Keep an object a native returned (its address) past this tick.
+---@param address integer
+---@return ScriptObject
+function Script.Hold(address) end
+
 ---Zeroed memory, 1 byte to 1 MiB, for natives that take a pointer.
 ---@param size integer
 ---@return NativeBuffer

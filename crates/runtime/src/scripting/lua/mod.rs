@@ -7,6 +7,7 @@ pub mod convert;
 mod imgui;
 mod memory;
 mod natives;
+mod script;
 pub mod types;
 
 pub use imgui::annotations as imgui_annotations;

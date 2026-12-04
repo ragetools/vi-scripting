@@ -7,10 +7,12 @@ use std::collections::VecDeque;
 
 use mlua::{AnyUserData, Lua, MultiValue, Table, Value as LuaValue};
 
+use super::script::{script_object, wrap_task};
 use super::types::{Buffer, Entity, Vector3, entity, vector};
 use crate::log::Level;
 use crate::natives::{
-    Backend, Failure, Kind, Native, Out, cell_f32, cells_vec3, float_cell, joaat, vec3_cells,
+    Backend, Failure, Kind, Native, Out, cell_f32, cells_vec3, float_cell, hash_value, joaat,
+    vec3_cells,
 };
 use crate::scripting::Registry;
 
@@ -49,7 +51,11 @@ fn scalar(value: &LuaValue) -> Option<u64> {
         LuaValue::Number(n) if n.fract() == 0.0 && n.abs() < 9.0e15 => Some(*n as i64 as u64),
         LuaValue::Number(n) => Some(float_cell(*n as f32)),
         LuaValue::String(s) => Some(u64::from(joaat(&s.to_string_lossy()))),
-        LuaValue::UserData(ud) => ud.borrow::<Buffer>().ok().map(|b| b.address()),
+        LuaValue::UserData(ud) => ud
+            .borrow::<Buffer>()
+            .ok()
+            .map(|b| b.address())
+            .or_else(|| script_object(value).and_then(|o| o.object().ok())),
         LuaValue::LightUserData(p) => Some(p.0 as u64),
         _ => None,
     }
@@ -146,6 +152,15 @@ fn push(
             value.type_name()
         )
     };
+    if let Some(object) = script_object(&value) {
+        let address = match param.kind {
+            Kind::Pointer | Kind::Out(_) => object.cell(),
+            Kind::Int | Kind::UInt | Kind::Int64 | Kind::Any | Kind::Handle => object.object(),
+            _ => return Err(wrong("a script object passes only as a pointer or an integer")),
+        };
+        cells.push(address.map_err(|e| wrong(&e.to_string()))?);
+        return Ok(());
+    }
     match param.kind {
         Kind::Float => {
             let n = number(&value).ok_or_else(|| wrong("expected a number"))?;
@@ -200,7 +215,7 @@ fn read_out(lua: &Lua, out: Out, buffer: &AnyUserData) -> mlua::Result<LuaValue>
     let b = buffer.borrow::<Buffer>()?;
     Ok(match out {
         Out::Int => LuaValue::Integer(i64::from(b.read::<i32>(0)?)),
-        Out::Hash => LuaValue::Integer(i64::from(b.read::<u32>(0)?)),
+        Out::Hash => LuaValue::Integer(hash_value(b.read::<u64>(0)?)),
         Out::Bool => LuaValue::Boolean(b.read::<u32>(0)? != 0),
         Out::Float => LuaValue::Number(f64::from(b.read::<f32>(0)?)),
         Out::Vector3 => vector(lua, b.read::<[f32; 3]>(0)?.map(f64::from))?,
@@ -208,15 +223,19 @@ fn read_out(lua: &Lua, out: Out, buffer: &AnyUserData) -> mlua::Result<LuaValue>
     })
 }
 
-fn decode(lua: &Lua, native: &Native, ret: &[u64]) -> mlua::Result<MultiValue> {
+fn decode(
+    lua: &Lua,
+    native: &Native,
+    backend: &dyn Backend,
+    ret: &[u64],
+) -> mlua::Result<MultiValue> {
     let mut out = MultiValue::new();
     match native.ret {
         None => {}
         Some(Kind::Bool) => out.push_back(LuaValue::Boolean(ret[0] & 0xFF != 0)),
         Some(Kind::Int) => out.push_back(LuaValue::Integer(i64::from(ret[0] as u32 as i32))),
-        Some(Kind::UInt | Kind::Hash) => {
-            out.push_back(LuaValue::Integer(i64::from(ret[0] as u32)))
-        }
+        Some(Kind::UInt) => out.push_back(LuaValue::Integer(i64::from(ret[0] as u32))),
+        Some(Kind::Hash) => out.push_back(LuaValue::Integer(hash_value(ret[0]))),
         Some(Kind::Int64 | Kind::Handle | Kind::String | Kind::Out(_)) => {
             out.push_back(LuaValue::Integer(ret[0] as i64))
         }
@@ -229,8 +248,11 @@ fn decode(lua: &Lua, native: &Native, ret: &[u64]) -> mlua::Result<MultiValue> {
             out.push_back(LuaValue::Table(t));
         }
         Some(Kind::Vector3) => out.push_back(vector(lua, cells_vec3(ret).map(f64::from))?),
+        Some(Kind::Any | Kind::Pointer) if native.ret_cells <= 1 => {
+            out.push_back(wrap_task(lua, backend.vm(), ret[0])?)
+        }
         Some(Kind::Any | Kind::Pointer) => {
-            for &cell in &ret[..native.ret_cells.clamp(1, MAX_RET)] {
+            for &cell in &ret[..native.ret_cells.min(MAX_RET)] {
                 out.push_back(LuaValue::Integer(cell as i64));
             }
         }
@@ -268,7 +290,7 @@ pub fn call(
     let back = native.ret_cells.clamp(1, MAX_RET);
     backend.invoke(native.id, &cells, &mut ret[..back])?;
     let refused = |e: mlua::Error| Failure::Refused(e.to_string());
-    let mut out = decode(lua, native, &ret).map_err(refused)?;
+    let mut out = decode(lua, native, backend, &ret).map_err(refused)?;
     for extra in scratch {
         out.push_back(match extra {
             Scratch::Buffer(buffer) => LuaValue::UserData(buffer),

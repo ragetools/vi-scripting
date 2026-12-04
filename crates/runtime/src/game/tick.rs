@@ -105,6 +105,7 @@ fn tick() {
     TICKS.fetch_add(1, Ordering::Relaxed);
     IN_TICK.set(true);
     super::script::run_as_game_script(|| {
+        super::vm::release_dropped();
         let _ = std::panic::catch_unwind(*on_tick);
     });
     IN_TICK.set(false);

@@ -458,6 +458,7 @@ pub fn install(lua: &Lua, shared: &Arc<Shared>) -> mlua::Result<()> {
     g.set_metatable(Some(meta));
 
     super::memory::install(lua, shared)?;
+    super::script::install(lua, shared)?;
 
     let wrap: Function = lua.load(PRELUDE).set_name("=prelude").call(())?;
     lua.set_named_registry_value(WRAP, wrap.clone())?;

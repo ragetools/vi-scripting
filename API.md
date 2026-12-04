@@ -151,7 +151,7 @@ call is a Lua error at the script's line and the game never sees it.
 | Table type | From Lua | To Lua |
 | --- | --- | --- |
 | `int`, `unsigned int`, `int64`, `Any` | integer, boolean, or a string (hashed with `joaat`) | integer |
-| `Hash` | integer, or a string (hashed with `joaat`) | integer |
+| `Hash` | integer, or a string (hashed with `joaat`) | integer: 64 bits where the game writes a 64-bit hash (model names) |
 | `Cam`, `Blip`, `Player`, `Volume` and the other handles | integer | integer |
 | `BOOL` | boolean or integer | boolean |
 | `float` | number | number |
@@ -159,7 +159,7 @@ call is a Lua error at the script's line and the game never sees it.
 | `Vector3` | `vector3`, `{x, y, z}`, or three numbers | `vector3` |
 | `Vector2` | `vector3`, `{x, y}`, or two numbers | `{x, y}` |
 | `int*`, `float*`, `BOOL*`, `Hash*`, `Vector3*`, `Blip*` | `nil` (or a `NativeBuffer`) | see below |
-| `Any*` | a `NativeBuffer`, an address, or `nil` | see below |
+| `Any*` | a `NativeBuffer`, an address, a `ScriptObject`, or `nil` | see below |
 | `const char*` | a `NativeBuffer`, an address, or `nil` | integer |
 
 **Pointers.** Where a native takes a pointer and the script passes `nil`, the native gets zeroed scratch memory. Once
@@ -167,6 +167,10 @@ it returns, what it wrote there comes back after its own result, in the order of
 boolean or `vector3` for a typed pointer, the `NativeBuffer` itself for `Any*`. A pointer in the middle of the
 parameters still takes its place: `_PARSEDDATA_TRY_GET_VECTOR(file, key, nil, 0)`. A script that passes its own
 `NativeBuffer` reads it itself.
+
+**Script objects.** A `ScriptObject` (see [Script objects](#script-objects)) passes as the cell that holds it where
+a native takes a pointer, and as the object itself where it takes an integer. An `Any` result that is a task of the
+game's scripts comes back as a `ScriptObject`.
 
 **Strings.** Where the table says `const char*`, the game takes one of its script `String` objects, not text: a Lua
 string there is refused. Hashes are what most natives take instead, and a Lua string passes as its `joaat` hash
@@ -356,11 +360,81 @@ for _, ped in ipairs(peds) do
 end
 ```
 
+## Script objects
+
+Some natives take or hand back objects of the game's own scripts: the asynchronous ones (`*_ASYNC`, `_CREATE_PED`,
+`_REQUEST_OUTFIT_*`) take the handle of a task type as their last argument and return a task, and others fill an array
+the script passes by `ref`. `Script` reaches them.
+
+| | |
+| --- | --- |
+| `Script.TypeHandle(name)` | The handle of a type of the game script natives run as, by its full name or its 64-bit hash (`'0x50C400F33D4A0D55'`, the `type_...` of the decompiled scripts); `nil` when it has none |
+| `Script.TaskType(result)` | The handle of ``System.Threading.Tasks.Task`1<result>``, or of `System.Threading.Tasks.Task` without `result` |
+| `Script.NewArray(element, capacity)` | An empty array of the element type (a name or a handle), as a `ScriptObject` |
+| `Script.Hold(address)` | Keep an object a native returned (its address) past the tick, as a `ScriptObject` |
+
+Names are the decompiled scripts' own, nested types joined with `+`: `PedMethods+CharacterAppearanceHandle`,
+`PedMethods+DynamicOutfitHandle`, `HashString`. A handle belongs to the game script natives run as (`status` names
+it).
+
+### ScriptObject
+
+The game's collector keeps a `ScriptObject` until the script lets go of it: past `Wait`, wherever the collector moves
+it.
+
+| | |
+| --- | --- |
+| `obj.address`, `obj.cell` | Where the object is now, and the cell that holds it; `nil` once released |
+| `task:IsCompleted()`, `task:Status()` | Whether it is done; `'running'`, `'completed'`, `'canceled'` or `'faulted'` |
+| `task:Await(timeout)` | `Wait` a tick at a time until it is done, at most `timeout` ms; its status |
+| `task:Result()`, `task:Cells()` | Once completed, its result: copied into a `NativeBuffer`, or as 64-bit integers the way natives take it |
+| `array:Read()` | Its count, the address of its first element and the size of one, like `Memory.ReadScriptArray` |
+| `obj:Release()` | Let the collector have it now |
+
+A ped created and dressed: `_CREATE_PED` takes a ped definition (`0x60560063` is a woman) and returns a task of the
+ped; `_REQUEST_OUTFIT_FROM_PED` returns a task of a 12-byte `CharacterAppearanceHandle`, which
+`_APPLY_INVENTORY_ITEM_TO_PED` takes as two cells. The outfit must be one of the ped's model (`0x3F4D392B` is one of
+the commonest); for any other, and for the player characters' models, the task completes at once with a handle
+`_IS_META_PED_VARIATION_REQUEST_VALID` says is not valid. `_RELEASE_REQUEST_HANDLE` gives the handle back.
+
+```lua
+CreateThread(function()
+    local me = PlayerPedId()
+    local at = GetOffsetFromEntityInWorldCoords(me, vector3(0.0, 3.0, 0.0))
+    local creating = CreatePed(0x60560063, at, 0.0, false, true, true, 0, false, 0.0, 0,
+        Script.TypeHandle('0x50C400F33D4A0D55'))
+    if creating:Await(10000) ~= 'completed' then
+        return
+    end
+    local ped = creating:Result():ReadEntity(0)
+    local outfit = Script.TaskType('PedMethods+CharacterAppearanceHandle')
+    local requesting = RequestOutfitFromPed(ped, 0x3F4D392B, 0, outfit)
+    if requesting:Await(10000) == 'completed' then
+        local handle, flags = requesting:Cells()
+        if IsMetaPedVariationRequestValid(handle, flags) then
+            ApplyInventoryItemToPed(ped, handle, flags, false)
+        end
+    end
+end)
+```
+
+An array a native fills through a pointer: the native may leave a new array in the cell, and the `ScriptObject`
+follows it.
+
+```lua
+local garments = Script.NewArray('HashString')
+if GetGarmentsOfKit(kit, nil, garments) then
+    local count, first, size = garments:Read()
+end
+```
+
 ## What keeps the game running
 
 - Natives run as one of the game's own scripts, the oldest still running (`status` names it): natives that read the
   script calling them (its tags, itemsets, blips) find one. Natives that would change or end that script
   (`SET_THIS_SCRIPT_CAN_BE_PAUSED`, `TERMINATE_THREAD` on its id...) are refused.
+- Natives run in a call frame of that script's program, as when its own code calls them: natives that read the
+  calling script's types (task and array types) find them.
 - A native that faults is caught: the call becomes a Lua error, the native lock and the engine's global locks it kept
   are released, and the console says where it faulted.
 - An assertion of the game that the game itself does not handle goes on into the game's own recovery, so the locks it

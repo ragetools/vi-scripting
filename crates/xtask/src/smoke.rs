@@ -17,9 +17,10 @@ struct TitleInfo {
 }
 
 /// Each part's log line and what it says when the part works.
-const EXPECTED: [(&str, &str); 6] = [
+const EXPECTED: [(&str, &str); 7] = [
     ("[natives] ", " natives bound to the "),
     ("[jobs] ", "checked first"),
+    ("[vm] ", "type handles for scripts"),
     ("[tick] ", "hooked"),
     ("[script] ", "natives run as a game script"),
     ("[present] ", "hooked"),

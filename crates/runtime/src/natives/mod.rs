@@ -2,7 +2,7 @@ pub mod luals;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use serde::Deserialize;
 
@@ -408,6 +408,90 @@ pub enum Failure {
     Fault(String),
 }
 
+/// A `Hash` result as the game wrote it: a 32-bit hash whole, a 64-bit one (model names) too. The result cells
+/// start zeroed, so a hash written in 32 bits leaves the high half at 0.
+pub fn hash_value(cell: u64) -> i64 {
+    if cell >> 32 == 0 {
+        i64::from(cell as u32)
+    } else {
+        cell as i64
+    }
+}
+
+/// An object of the game's scripts kept from their collector: the collector reads the cell, keeps what it holds
+/// alive and updates the cell when it moves the object. Dropping the root gives the cell back.
+pub struct Root {
+    cell: u64,
+    release: Option<Box<dyn FnOnce() + Send + Sync>>,
+}
+
+impl Root {
+    pub fn new(cell: u64, release: Box<dyn FnOnce() + Send + Sync>) -> Self {
+        Self {
+            cell,
+            release: Some(release),
+        }
+    }
+
+    /// The cell: a `ref` to the object, where a native may leave another object in its place.
+    pub fn cell(&self) -> u64 {
+        self.cell
+    }
+
+    /// The object where the collector keeps it now, 0 once the cell holds none.
+    pub fn object(&self) -> u64 {
+        crate::memory::read_array::<8>(self.cell).map_or(0, u64::from_le_bytes)
+    }
+}
+
+impl Drop for Root {
+    fn drop(&mut self) {
+        if let Some(release) = self.release.take() {
+            release();
+        }
+    }
+}
+
+/// A task of the game's scripts as it stands: its status as .NET numbers them (5 ran to completion, 6 canceled,
+/// 7 faulted, below 5 not done) and the bytes of its result, final once it ran to completion.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScriptTask {
+    pub status: u8,
+    pub result: Vec<u8>,
+}
+
+impl ScriptTask {
+    pub const COMPLETED: u8 = 5;
+    pub const CANCELED: u8 = 6;
+    pub const FAULTED: u8 = 7;
+
+    pub fn done(&self) -> bool {
+        (Self::COMPLETED..=Self::FAULTED).contains(&self.status)
+    }
+
+    pub fn status_name(&self) -> &'static str {
+        match self.status {
+            Self::COMPLETED => "completed",
+            Self::CANCELED => "canceled",
+            Self::FAULTED => "faulted",
+            _ => "running",
+        }
+    }
+}
+
+/// The game's script VM, for natives that take or hand back its objects: type handles, tasks, arrays.
+pub trait ScriptVm: Send + Sync {
+    /// The handle natives take for a type of the game script natives run as, by its full name
+    /// (``System.Threading.Tasks.Task`1<PedMethods+CharacterAppearanceHandle>``) or its 64-bit hash (`0x46D5...`).
+    fn type_handle(&self, name: &str) -> Result<Option<u32>, String>;
+    /// Keeps `object` from the collector.
+    fn root(&self, object: u64) -> Result<Root, String>;
+    /// A new array of the type `element` (a handle) with no element, kept from the collector.
+    fn new_array(&self, element: u32, capacity: u32) -> Result<Root, String>;
+    /// `None` when `object` is not a task.
+    fn task(&self, object: u64) -> Option<ScriptTask>;
+}
+
 /// Where native calls go: the game's handlers in game, a stand-in in tests and previews.
 pub trait Backend: Send + Sync {
     fn bound(&self, id: u64) -> bool;
@@ -420,6 +504,10 @@ pub trait Backend: Send + Sync {
 
     /// Where the game's image is mapped.
     fn game_base(&self) -> Option<u64> {
+        None
+    }
+
+    fn vm(&self) -> Option<Arc<dyn ScriptVm>> {
         None
     }
 }

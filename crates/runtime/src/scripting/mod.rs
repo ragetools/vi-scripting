@@ -424,7 +424,7 @@ pub(crate) mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
 
     use crate::log::Line;
-    use crate::natives::{Failure, db, vec3_cells};
+    use crate::natives::{Failure, Root, ScriptTask, ScriptVm, db, vec3_cells};
 
     pub(crate) struct Folder(PathBuf);
 
@@ -472,6 +472,79 @@ pub(crate) mod tests {
     pub(crate) struct Fake {
         pub(crate) calls: Mutex<Vec<(&'static str, Vec<u64>)>>,
         timer: std::sync::atomic::AtomicU64,
+        pub(crate) vm: Arc<FakeVm>,
+    }
+
+    /// An empty script array, and one of two 8-byte elements, laid out as the game lays them out.
+    static EMPTY: [u64; 5] = [0, 0, 8, 0, 0];
+    static FILLED: [u64; 7] = [0, 2 | (2 << 32), 8, 0, 0, 0xA1, 0xB2];
+
+    /// A task the game completes when the test says, its result 12 bytes at +0x28; roots counted as they go.
+    pub(crate) struct FakeVm {
+        task: Box<Mutex<[u8; 0x40]>>,
+        pub(crate) roots: AtomicU32,
+    }
+
+    impl Default for FakeVm {
+        fn default() -> Self {
+            Self {
+                task: Box::new(Mutex::new([0; 0x40])),
+                roots: AtomicU32::new(0),
+            }
+        }
+    }
+
+    impl FakeVm {
+        fn task_address(&self) -> u64 {
+            self.task.lock().unwrap().as_ptr() as u64
+        }
+
+        pub(crate) fn complete(&self, result: [u8; 12]) {
+            let mut task = self.task.lock().unwrap();
+            task[0x12] = ScriptTask::COMPLETED;
+            task[0x28..0x34].copy_from_slice(&result);
+        }
+    }
+
+    impl ScriptVm for FakeVm {
+        fn type_handle(&self, name: &str) -> Result<Option<u32>, String> {
+            Ok(match name {
+                "System.Threading.Tasks.Task`1<PedMethods+CharacterAppearanceHandle>" => Some(0xB5D1),
+                "HashString" => Some(0xB5D5),
+                _ => None,
+            })
+        }
+
+        fn root(&self, object: u64) -> Result<Root, String> {
+            let cell = Box::into_raw(Box::new(object)) as u64;
+            self.roots.fetch_add(1, Ordering::Relaxed);
+            let roots: *const AtomicU32 = &self.roots;
+            let roots = roots as usize;
+            Ok(Root::new(
+                cell,
+                Box::new(move || {
+                    drop(unsafe { Box::from_raw(cell as *mut u64) });
+                    unsafe { &*(roots as *const AtomicU32) }.fetch_sub(1, Ordering::Relaxed);
+                }),
+            ))
+        }
+
+        fn new_array(&self, element: u32, _: u32) -> Result<Root, String> {
+            if element != 0xB5D5 {
+                return Err(format!("no type {element:#x}"));
+            }
+            self.root(EMPTY.as_ptr() as u64)
+        }
+
+        fn task(&self, object: u64) -> Option<ScriptTask> {
+            (object == self.task_address()).then(|| {
+                let task = self.task.lock().unwrap();
+                ScriptTask {
+                    status: task[0x12],
+                    result: task[0x28..0x34].to_vec(),
+                }
+            })
+        }
     }
 
     impl Backend for Fake {
@@ -502,9 +575,19 @@ pub(crate) mod tests {
                     (args[2] as *mut u64).write(NEARBY.as_ptr() as u64)
                 },
                 "GET_GAME_TIMER" => ret[0] = self.timer.fetch_add(100, Ordering::Relaxed),
+                "GET_ENTITY_MODEL" => ret[0] = 0x6B13_B6B4_3F95_9856,
+                "_GET_ENTITY_LABEL_HASH" => ret[0] = 0xDEAD_BEEF,
+                "_REQUEST_OUTFIT_FROM_PED" => ret[0] = self.vm.task_address(),
+                "_GET_GARMENTS_OF_KIT" => unsafe {
+                    (args[2] as *mut u64).write(FILLED.as_ptr() as u64)
+                },
                 _ => {}
             }
             Ok(())
+        }
+
+        fn vm(&self) -> Option<Arc<dyn ScriptVm>> {
+            Some(self.vm.clone())
         }
 
         fn entity_address(&self, lo: u64, hi: u64) -> Result<Option<u64>, Failure> {
@@ -1042,5 +1125,93 @@ pub(crate) mod tests {
             "stopped"
         );
         assert_eq!(view.commands, ["first"]);
+    }
+
+    #[test]
+    fn async_natives_hand_back_tasks_that_scripts_await() {
+        let mut h = one(
+            "tasks",
+            "CreateThread(function()\n\
+                 local outfit = Script.TaskType('PedMethods+CharacterAppearanceHandle')\n\
+                 local task = RequestOutfitFromPed(PlayerPedId(), 0x31979DC0, 0, outfit)\n\
+                 print('waiting', task:IsCompleted(), task:Status(), task:Await(0), task:Result())\n\
+                 print('awaited', task:Await())\n\
+                 local a, b = task:Cells()\n\
+                 print(string.format('cells %x %x', a, b), task:Result():ReadInt(8))\n\
+                 ApplyInventoryItemToPed(PlayerPedId(), a, b, false)\n\
+                 task:Release()\n\
+                 print(tostring(task), pcall(task.Status, task))\n\
+             end)",
+        );
+        h.scripting.start("test").unwrap();
+        h.tick(16);
+        h.tick(16);
+        assert!(
+            h.printed("waiting    false    running    running    nil"),
+            "{:?}",
+            h.take()
+        );
+        assert_eq!(h.fake.vm.roots.load(Ordering::Relaxed), 1, "the task is held");
+        h.fake.vm.complete([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+        h.tick(16);
+        let out = h.take().join("\n");
+        assert!(out.contains("awaited    completed"), "{out}");
+        assert!(out.contains("cells 807060504030201 c0b0a09    202050057"), "{out}");
+        assert!(
+            out.contains("ScriptObject(released)    false") && out.contains("was released"),
+            "{out}"
+        );
+        assert_eq!(h.fake.vm.roots.load(Ordering::Relaxed), 0, "the task was let go");
+        let calls = h.fake.calls.lock().unwrap().clone();
+        let request = calls
+            .iter()
+            .find(|(n, _)| *n == "_REQUEST_OUTFIT_FROM_PED")
+            .unwrap();
+        assert_eq!(request.1, [0x10, 0x20, 0x31979DC0, 0, 0xB5D1]);
+        let apply = calls
+            .iter()
+            .find(|(n, _)| *n == "_APPLY_INVENTORY_ITEM_TO_PED")
+            .unwrap();
+        assert_eq!(apply.1, [0x10, 0x20, 0x0807_0605_0403_0201, 0x0C0B_0A09, 0]);
+    }
+
+    #[test]
+    fn arrays_pass_by_ref_and_follow_what_the_native_leaves() {
+        let mut h = one(
+            "arrays",
+            "local tags = Script.NewArray('HashString')\n\
+             print('empty', tags:Read())\n\
+             GetGarmentsOfKit(5, nil, tags)\n\
+             local count, first, size = tags:Read()\n\
+             print('filled', count, size, Memory.ReadInt64(first), Memory.ReadInt64(first + size))\n\
+             print(pcall(Script.NewArray, 'Nowhere'))\n\
+             print(Script.TypeHandle('HashString'), Script.TypeHandle('Nowhere'))",
+        );
+        h.scripting.start("test").unwrap();
+        let out = h.take().join("\n");
+        assert!(out.contains("empty    0"), "{out}");
+        assert!(out.contains("filled    2    8    161    178"), "{out}");
+        assert!(
+            out.contains("false") && out.contains("no type Nowhere in the game script"),
+            "{out}"
+        );
+        assert!(out.contains("46549    nil"), "{out}");
+        let calls = h.fake.calls.lock().unwrap().clone();
+        let (_, args) = calls
+            .iter()
+            .find(|(n, _)| *n == "_GET_GARMENTS_OF_KIT")
+            .unwrap();
+        assert_eq!(args[0], 5);
+        assert_ne!(args[2], EMPTY.as_ptr() as u64, "the cell, not the array");
+    }
+
+    #[test]
+    fn hashes_come_back_whole_in_64_bits_and_as_32_bits_otherwise() {
+        let mut h = one(
+            "hashes",
+            "print(string.format('%x %x', GetEntityModel(PlayerPedId()), GetEntityLabelHash(PlayerPedId())))",
+        );
+        h.scripting.start("test").unwrap();
+        assert!(h.printed("6b13b6b43f959856 deadbeef"), "{:?}", h.take());
     }
 }
